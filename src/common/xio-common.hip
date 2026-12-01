@@ -596,6 +596,19 @@ hsa_status_t allocDeviceMemory(size_t size, void** ptr, const char* label,
     return HSA_STATUS_SUCCESS;
   }
 
+  // Note: XIO_DEVICE_MEM_FINE_GRAINED is 0x0, can't check by &)
+  if (flags == XIO_DEVICE_MEM_FINE_GRAINED) {
+    hipError_t err = hipExtMallocWithFlags(ptr, size, hipDeviceMallocFinegrained);
+    if (err != hipSuccess) {
+      std::cerr << "Error: (" << label
+                << "): hipExtMallocWithFlags "
+                   "(finegrained) failed: "
+                << hipGetErrorString(err) << std::endl;
+      return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+    }
+    return HSA_STATUS_SUCCESS;
+  }
+
   if (flags & XIO_DEVICE_MEM_UNCACHED) {
     hipError_t err = hipExtMallocWithFlags(ptr, size, hipDeviceMallocUncached);
     if (err != hipSuccess) {
@@ -633,6 +646,11 @@ void freeDeviceMemory(void* ptr, unsigned flags) {
   }
 
   if (flags & XIO_DEVICE_MEM_HIP) {
+    (void)hipFree(ptr);
+    return;
+  }
+
+  if (flags == XIO_DEVICE_MEM_FINE_GRAINED) {
     (void)hipFree(ptr);
     return;
   }
@@ -805,7 +823,7 @@ hipError_t allocateQueue(size_t size, bool isDeviceMemory,
                          const char* queueName, void** ptr) {
   if (isDeviceMemory) {
     hsa_status_t s = allocDeviceMemory(size, ptr, queueName,
-                                       XIO_DEVICE_MEM_HIP);
+                                       XIO_DEVICE_MEM_FINE_GRAINED);
     if (s != HSA_STATUS_SUCCESS)
       return hipErrorMemoryAllocation;
     hipError_t memsetErr = hipMemset(*ptr, 0, size);
@@ -823,7 +841,7 @@ hipError_t allocateQueue(size_t size, bool isDeviceMemory,
 
 void freeQueue(void* ptr, bool isDeviceMemory, const char* queueName) {
   if (isDeviceMemory) {
-    freeDeviceMemory(ptr, XIO_DEVICE_MEM_HIP);
+    freeDeviceMemory(ptr, XIO_DEVICE_MEM_FINE_GRAINED);
   } else {
     freeHostMemory(ptr, XIO_HOST_MEM_MAPPED);
   }
