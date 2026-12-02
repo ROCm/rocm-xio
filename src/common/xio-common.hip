@@ -760,22 +760,18 @@ void freeHostMemory(void* ptr, unsigned flags) {
     return;
   }
 
-  if (flags & XIO_HOST_MEM_DEFAULT) {
-    hipError_t err = hipHostFree(ptr);
-    if (err != hipSuccess)
-      free(ptr);
-    return;
-  }
-
   if (flags & XIO_HOST_MEM_PINNED) {
     (void)hipHostUnregister(ptr);
     free(ptr);
     return;
   }
 
-  hipError_t err = hipHostFree(ptr);
-  if (err != hipSuccess)
+  // XIO_HOST_MEM_DEFAULT | XIO_HOST_MEM_MAPPED | XIO_HOST_MEM_COHERENT
+  // Only fall back to free() if allocHostMemory() fell back to malloc()
+  // in which case hipHostFree() returns hipErrorInvalidValue.
+  if (hipHostFree(ptr) == hipErrorInvalidValue) {
     free(ptr);
+  }
 }
 
 __host__ hsa_status_t exportDmabuf(const void* ptr, size_t size, int* fd_out,
