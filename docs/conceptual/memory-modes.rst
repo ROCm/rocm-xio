@@ -36,9 +36,8 @@ Host memory allocation
 All host allocation in ROCm XIO goes through ``allocHostMemory()`` with
 ``XIO_HOST_MEM_*`` flags:
 
-- ``XIO_HOST_MEM_MAPPED`` (0x0) -- ``hipHostMalloc(Mapped)`` with ``malloc``
-  fallback. Default for queues, timing buffers, and GPU-accessible host
-  memory.
+- ``XIO_HOST_MEM_MAPPED`` (0x0) -- ``hipHostMalloc(Mapped)``. Default
+  for queues, timing buffers, and GPU-accessible host memory.
 - ``XIO_HOST_MEM_COHERENT`` (0x1) -- adds ``hipHostMallocCoherent`` for
   cross-device visibility (for example, 2-node RDMA buffers on MI250).
 - ``XIO_HOST_MEM_PINNED`` (0x2) -- ``posix_memalign`` +
