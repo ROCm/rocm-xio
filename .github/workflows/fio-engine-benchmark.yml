@@ -71,9 +71,11 @@ jobs:
           cp build/rocm-xio-shared/librocm-xio.so* build/fio-engine/lib/
 
       # ── Build fio + engine ─────────────────────────────────────────────
+      # Pinned to the release 0001-rocm-xio-engine.patch is made against.
       - name: Clone fio
         run: |
-          git clone --depth 1 https://github.com/axboe/fio.git build/fio-src
+          git clone --depth 1 --branch fio-3.43 \
+            https://github.com/axboe/fio.git build/fio-src
           cd build/fio-src
           git apply $GITHUB_WORKSPACE/docker/rocm-xio-engine/0001-rocm-xio-engine.patch
           ./configure --prefix=$GITHUB_WORKSPACE/build/fio

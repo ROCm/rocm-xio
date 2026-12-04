@@ -69,9 +69,13 @@ jobs:
           done
           echo "All required nvme-ep symbols declared with XIO_API"
 
+      # Pinned: 0001-rocm-xio-engine.patch is made against this release, and
+      # upstream master keeps adding option groups next to the ones it
+      # touches. Rebase the patch when bumping the tag.
       - name: Get fio source
         run: |
-          git clone --depth 1 https://github.com/axboe/fio.git /tmp/fio
+          git clone --depth 1 --branch fio-3.43 \
+            https://github.com/axboe/fio.git /tmp/fio
 
       - name: Apply fio optgroup patch
         run: |
