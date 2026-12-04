@@ -220,7 +220,7 @@ CreateCopyWaitSignalPacketMI4(void* srcBuf, void* dstBuf,
  * @param out Receives the packed DWORDs.
  * @return Number of DWORDs written to |out| (7, 12, 14 or 19).
  */
-__device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
+__host__ __device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
   const SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt, uint32_t (&out)[19]) {
   const uint32_t* dw = reinterpret_cast<const uint32_t*>(&pkt);
   uint32_t n = 0;
@@ -234,6 +234,36 @@ __device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
   if (pkt.HEADER_UNION.signal) {
     for (uint32_t i = 14; i <= 18; ++i)
       out[n++] = dw[i];
+  }
+  return n;
+}
+
+/**
+ * @brief Unpack a COPY_LINEAR_WAIT_SIGNAL_MI4 from the stream the engine reads.
+ *
+ * The inverse of CompactCopyWaitSignalMI4: reads the header, then only the
+ * sections its wait and signal bits announce. Absent sections are zero in
+ * |pkt|. A plain copy (neither bit) is the 7-DWORD form.
+ *
+ * @param in  First DWORD of the packet.
+ * @param pkt Receives the full 19-DWORD layout.
+ * @return Number of DWORDs the packet occupies in the stream.
+ */
+__host__ __device__ __forceinline__ uint32_t ExpandCopyWaitSignalMI4(
+  const uint32_t* in, SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt) {
+  pkt = {};
+  uint32_t* dw = reinterpret_cast<uint32_t*>(&pkt);
+  uint32_t n = 0;
+  dw[0] = in[n++];
+  if (pkt.HEADER_UNION.wait) {
+    for (uint32_t i = 1; i <= 7; ++i)
+      dw[i] = in[n++];
+  }
+  for (uint32_t i = 8; i <= 13; ++i)
+    dw[i] = in[n++];
+  if (pkt.HEADER_UNION.signal) {
+    for (uint32_t i = 14; i <= 18; ++i)
+      dw[i] = in[n++];
   }
   return n;
 }
