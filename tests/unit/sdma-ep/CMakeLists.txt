@@ -20,3 +20,14 @@ xio_add_test(
   TIMEOUT 30
   INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/sdma-ep
 )
+
+# Checks the OSS7 fused-copy stream layout, so it is built with the OSS7
+# packets whatever the build's target.
+xio_add_test(
+  NAME test-sdma-oss7-fused-copy
+  SOURCE test-sdma-oss7-fused-copy.hip
+  LABELS unit sdma
+  TIMEOUT 30
+  INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/sdma-ep
+)
+target_compile_definitions(test-sdma-oss7-fused-copy PRIVATE XIO_SDMA_OSS7=1)
