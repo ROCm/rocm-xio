@@ -35,15 +35,6 @@ __device__ static inline uint16_t mlx5_wqe_idx(const gda_mlx5_device_sq& sq,
   return sq.tail + lane_id;
 }
 
-template <typename T>
-__device__ static inline bool mlx5_atomic_compare(T* obj, T* expected,
-                                                  int order, int scope) {
-  T exp = *expected;
-  T val = __hip_atomic_load(obj, order, scope);
-  *expected = val;
-  return val == exp;
-}
-
 __device__ static inline const char* mlx5_syndrome_str(uint8_t syndrome) {
   switch (syndrome) {
     case 0x01:
@@ -93,7 +84,8 @@ __device__ void Ops::ring_doorbell(QueuePair& qp, uint16_t sq_wqebb_counter,
 }
 
 __device__ void Ops::ring_doorbell_only(QueuePair& qp) {
-  uint16_t last = (qp.mlx5_sq_.tail - 1) % qp.mlx5_sq_.depth;
+  uint16_t last = static_cast<uint16_t>(qp.mlx5_sq_.tail - 1) %
+                  qp.mlx5_sq_.depth;
   ring_doorbell(qp, qp.mlx5_sq_.tail, qp.mlx5_sq_.buf[last]);
 }
 
@@ -134,41 +126,33 @@ __device__ static inline void mlx5_update_cq_ci(gda_mlx5_device_cq& cq) {
 
 __device__ void Ops::poll_cq_until(QueuePair& qp,
                                    uint16_t requested_available_slots) {
-  uint16_t sq_depth = qp.mlx5_sq_.depth;
+  gda_mlx5_device_sq& sq = qp.mlx5_sq_;
+  gda_mlx5_device_cq& cq = qp.mlx5_cq_;
+  const uint16_t sq_depth = sq.depth;
+  const uint32_t cq_depth = cq.depth;
 
-  uint64_t sq_post = __hip_atomic_load(&qp.mlx5_sq_.post, __ATOMIC_ACQUIRE,
-                                       __HIP_MEMORY_SCOPE_AGENT);
-  if (sq_post <= static_cast<uint64_t>(sq_depth - requested_available_slots))
-    return;
+  // sq.head is the index after the last WQE whose CQE has been consumed. It
+  // persists across calls, so an empty CQ with nothing outstanding returns
+  // and an empty CQ with WQEs in flight waits.
+  for (;;) {
+    uint16_t sq_tail = __hip_atomic_load(&sq.tail, __ATOMIC_ACQUIRE,
+                                         __HIP_MEMORY_SCOPE_AGENT);
+    uint16_t consumed_slots = sq_tail - sq.head;
+    uint16_t available_slots = sq_depth - consumed_slots;
+    if (available_slots >= requested_available_slots)
+      return;
 
-  uint32_t cq_depth = qp.mlx5_cq_.depth;
-  uint16_t consumed_slots;
-  uint16_t available_slots;
-
-  do {
-    uint32_t ci = qp.mlx5_cq_.cons_index;
-    uint32_t cq_idx = ci % cq_depth;
+    uint32_t ci = cq.cons_index;
+    struct mlx5_cqe64* cqe = &cq.buf[ci % cq_depth];
     uint8_t owner_expected = (ci / cq_depth) & 1;
-
-    struct mlx5_cqe64* cqe = &qp.mlx5_cq_.buf[cq_idx];
 
     uint8_t op_own = __hip_atomic_load(const_cast<uint8_t*>(&cqe->op_own),
                                        __ATOMIC_ACQUIRE,
                                        __HIP_MEMORY_SCOPE_SYSTEM);
     uint8_t opcode = op_own >> 4;
-    uint8_t owner = op_own & 1;
 
-    if (owner != owner_expected) {
-      sq_post = __hip_atomic_load(&qp.mlx5_sq_.post, __ATOMIC_ACQUIRE,
-                                  __HIP_MEMORY_SCOPE_AGENT);
+    if ((op_own & 1) != owner_expected || opcode == MLX5_CQE_INVALID)
       continue;
-    }
-
-    if (opcode == MLX5_CQE_INVALID) {
-      sq_post = __hip_atomic_load(&qp.mlx5_sq_.post, __ATOMIC_ACQUIRE,
-                                  __HIP_MEMORY_SCOPE_AGENT);
-      continue;
-    }
 
     if (opcode == MLX5_CQE_REQ_ERR) {
       check_cqe_error(qp, cqe);
@@ -178,22 +162,11 @@ __device__ void Ops::poll_cq_until(QueuePair& qp,
                                                 &cqe->wqe_counter),
                                               __ATOMIC_ACQUIRE,
                                               __HIP_MEMORY_SCOPE_SYSTEM);
-    uint16_t sq_head = endian::from_be(be_wqe_counter);
+    sq.head = endian::from_be(be_wqe_counter) + 1;
 
-    qp.mlx5_cq_.cons_index = ci + 1;
-    mlx5_update_cq_ci(qp.mlx5_cq_);
-
-    uint16_t sq_tail = __hip_atomic_load(&qp.mlx5_sq_.tail, __ATOMIC_ACQUIRE,
-                                         __HIP_MEMORY_SCOPE_AGENT);
-
-    uint16_t posted = sq_tail;
-    uint16_t completed = sq_head + 1;
-    consumed_slots = posted - completed;
-    available_slots = sq_depth - consumed_slots;
-
-  } while (!mlx5_atomic_compare(&qp.mlx5_sq_.post, &sq_post, __ATOMIC_ACQUIRE,
-                                __HIP_MEMORY_SCOPE_AGENT) ||
-           available_slots < requested_available_slots);
+    cq.cons_index = ci + 1;
+    mlx5_update_cq_ci(cq);
+  }
 }
 
 __device__ void Ops::quiet(QueuePair& qp) {
