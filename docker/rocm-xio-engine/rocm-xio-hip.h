@@ -88,6 +88,21 @@ int rxio_copy_to_gpu(struct rxio_queue_ctx* ctx, const void* src, size_t len,
  */
 void* rxio_host_buf(struct rxio_queue_ctx* ctx, int slot);
 
+/*
+ * CPU-driven queue API — the calling thread builds SQEs, rings the BAR0
+ * doorbells and polls the CQ itself. Use instead of, never together
+ * with, rxio_start_persistent on the same context. Requires host memory
+ * for the queues and data buffer (memory_mode 0).
+ *
+ * rxio_cpu_post: submit one command; -ENOSPC when the NVMe SQ is full.
+ * rxio_cpu_reap: returns 1 and sets *slot and *nvme_status (CQE status
+ *   field without the phase bit; 0 = success) when a command completed,
+ *   0 when none has.
+ */
+int rxio_cpu_post(struct rxio_queue_ctx* ctx, uint64_t lba, uint32_t lbas,
+                  int is_write, int slot);
+int rxio_cpu_reap(struct rxio_queue_ctx* ctx, int* slot, int* nvme_status);
+
 /* rxio_teardown — quiesce resume, delete queue, free GPU resources. */
 void rxio_teardown(struct rxio_queue_ctx* ctx);
 

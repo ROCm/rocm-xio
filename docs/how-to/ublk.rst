@@ -16,16 +16,26 @@ can use a block device (``fio``, ``dd``, a filesystem) can then drive
 the GPU-to-NVMe path without linking against rocm-xio.
 
 Each ublk queue is served by one thread that owns one NVMe I/O queue
-and one ``gpuKernelPersistent`` instance.  The thread receives block
-requests from the ublk driver over ``io_uring``, posts them to the GPU
-work ring, and commits the results.  This is the same queue model as
-the :ref:`fio engine <fio-engine>`, and the two share their NVMe queue
-setup code.
+and its doorbells.  The thread receives block requests from the ublk
+driver over ``io_uring``, has them executed on its NVMe queue, and
+commits the results.  Two engines can drive that queue:
+
+* ``gpu`` -- a ``gpuKernelPersistent`` instance builds the commands,
+  rings the doorbells, and polls for completions.  This is the same
+  queue model as the :ref:`fio engine <fio-engine>`.
+* ``cpu`` -- the queue thread does the same work itself from user
+  space, writing to the queue memory and the mapped BAR0 doorbells
+  without entering the kernel NVMe driver.
+
+Both engines share their NVMe queue setup code with the fio engine, and
+both leave the remaining NVMe queues to the kernel driver, so the
+kernel block device, a ``cpu`` server, and a ``gpu`` server can use the
+same drive at the same time.
 
 .. note::
 
-   ``xio-ublk`` is new and has only been compiled, not yet validated on
-   hardware.  Treat the namespace it serves as scratch storage.
+   ``xio-ublk`` is new.  It has been exercised on one drive and one
+   kernel only, so treat the namespace it serves as scratch storage.
 
 Prerequisites
 =============
@@ -78,9 +88,15 @@ Options
      - ``128k``
      - Largest request the block layer may send, a multiple of 4096 up
        to 512K.  Sets the per-request buffer size.
+   * - ``--engine``
+     - ``gpu``
+     - What drives the NVMe queue and doorbells: ``gpu`` or ``cpu``.
+       The ``cpu`` engine needs ``--memory-mode 0`` and ``--depth``
+       below ``--nvme-queue-size``.
    * - ``--gpu-id``
      - ``0``
-     - HIP device index.
+     - HIP device index.  The ``cpu`` engine still uses the GPU runtime
+       to allocate and map the queue and data buffers.
    * - ``--nvme-queue-id``
      - ``0``
      - NVMe queue ID for ublk queue 0; ublk queue ``k`` uses this value
@@ -134,7 +150,7 @@ in the foreground:
 
 .. code-block:: text
 
-   xio-ublk: /dev/ublkb0 ready (nvme backend, 1 queue, depth 32, ...)
+   xio-ublk: /dev/ublkb0 ready (nvme/gpu backend, 1 queue, depth 32, ...)
 
 Drive it from another terminal with any block I/O tool:
 
@@ -144,7 +160,20 @@ Drive it from another terminal with any block I/O tool:
      --rw=randread --bs=4k --iodepth=16 --ioengine=io_uring \
      --runtime=15 --time_based=1
 
-Stop the server with ``Ctrl-C`` or ``SIGTERM``.  It waits for
+To serve the same drive from user space on a second queue, start
+another server with the ``cpu`` engine and a different NVMe queue ID:
+
+.. code-block:: bash
+
+   sudo LD_LIBRARY_PATH=/opt/rocm/lib \
+     HSA_FORCE_FINE_GRAIN_PCIE=1 \
+     ./build/xio-ublk \
+       --controller /dev/nvme1 \
+       --engine cpu \
+       --nvme-queue-id 31 \
+       --dev-id 1
+
+Stop a server with ``Ctrl-C`` or ``SIGTERM``.  It waits for
 outstanding requests, removes ``/dev/ublkbN``, and returns the NVMe
 queues to the kernel driver.
 
@@ -156,12 +185,18 @@ Limitations
   never sends a flush.  Data written to a drive that has a volatile
   write cache is therefore not guaranteed durable across power loss.
 * The persistent GPU kernel does not report the NVMe completion status,
-  so a failed NVMe command is reported to the block layer as success.
+  so with the ``gpu`` engine a failed NVMe command is reported to the
+  block layer as success.  The ``cpu`` engine reports failures as I/O
+  errors.
 * The ublk driver copies each request between its pages and the
   server's host data buffer.  GPU VRAM data buffers and ublk zero-copy
   are not supported.
-* Each queue's persistent kernel executes one NVMe command at a time,
-  so throughput scales with ``--queues`` rather than ``--depth``.
+* With the ``gpu`` engine each queue's persistent kernel executes one
+  NVMe command at a time, so throughput scales with ``--queues`` rather
+  than ``--depth``.  The ``cpu`` engine keeps up to ``--depth`` commands
+  in flight.
+* A ``cpu`` engine queue thread polls for completions and uses a full
+  CPU core while requests are outstanding.
 * Only namespace 1 is served, and ublk user recovery is not
   implemented: if the server exits abnormally, delete the stale device
   with ``ublk del`` or by reloading ``ublk_drv``.

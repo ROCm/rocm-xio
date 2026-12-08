@@ -2,14 +2,16 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * GPU-initiated NVMe backend for xio-ublk. Each ublk queue owns one
- * NVMe I/O queue and one gpuKernelPersistent instance, driven through
- * the same rxio_* shim as the fio engine.
+ * NVMe backend for xio-ublk. Each ublk queue owns one NVMe I/O queue,
+ * set up through the same rxio_* shim as the fio engine. The queue is
+ * driven either by a gpuKernelPersistent instance (GPU engine) or by
+ * the ublk queue thread itself (CPU engine).
  */
 
 #include <cerrno>
 #include <cstdio>
 #include <deque>
+#include <vector>
 
 #include "rocm-xio-hip.h"
 #include "ublk-backend.h"
@@ -66,6 +68,10 @@ public:
     geometry_.lbaSize = rxio_lba_size(ctx_);
     geometry_.capacityBytes = rxio_ns_capacity_lbas(ctx_) * geometry_.lbaSize;
 
+    if (opts_.cpuEngine) {
+      lengths_.assign(depth, 0);
+      return 0;
+    }
     rc = rxio_start_persistent(ctx_, static_cast<int>(depth));
     if (rc < 0) {
       teardown();
@@ -84,18 +90,37 @@ public:
 
   int submit(unsigned tag, bool isWrite, uint64_t offset,
              uint32_t length) override {
-    int rc = rxio_post_work(ctx_, offset / geometry_.lbaSize,
-                            length / geometry_.lbaSize, isWrite ? 1 : 0,
-                            static_cast<int>(tag));
+    uint64_t lba = offset / geometry_.lbaSize;
+    uint32_t lbas = length / geometry_.lbaSize;
+    int slot = static_cast<int>(tag);
+    int rc = opts_.cpuEngine
+               ? rxio_cpu_post(ctx_, lba, lbas, isWrite ? 1 : 0, slot)
+               : rxio_post_work(ctx_, lba, lbas, isWrite ? 1 : 0, slot);
     if (rc == -ENOSPC)
       return -EAGAIN;
     if (rc < 0)
       return rc;
-    inflight_.push_back({tag, length});
+    if (opts_.cpuEngine)
+      lengths_[tag] = length;
+    else
+      inflight_.push_back({tag, length});
     return 0;
   }
 
   int reap(unsigned* tag, int* result) override {
+    if (opts_.cpuEngine) {
+      int slot = -1, status = 0;
+      if (rxio_cpu_reap(ctx_, &slot, &status) != 1)
+        return 0;
+      if (slot < 0 || static_cast<size_t>(slot) >= lengths_.size()) {
+        fprintf(stderr, "xio-ublk: CQE for unknown command id %d\n", slot + 1);
+        return 0;
+      }
+      *tag = static_cast<unsigned>(slot);
+      *result = status ? -EIO : static_cast<int>(lengths_[slot]);
+      return 1;
+    }
+
     if (inflight_.empty())
       return 0;
     int rc = rxio_reap(ctx_);
@@ -126,7 +151,8 @@ private:
   BackendOptions opts_;
   struct rxio_queue_ctx* ctx_ = nullptr;
   Geometry geometry_;
-  std::deque<Inflight> inflight_;
+  std::deque<Inflight> inflight_; /* GPU engine: submission order */
+  std::vector<uint32_t> lengths_; /* CPU engine: bytes per tag */
 };
 
 class NvmeBackendFactory final : public BackendFactory {
@@ -155,6 +181,10 @@ std::unique_ptr<BackendFactory> makeNvmeBackendFactory(
             "xio-ublk: memory mode 0x%x places the data buffer in GPU "
             "VRAM, which the ublk driver cannot copy to or from\n",
             o.memoryMode);
+    return nullptr;
+  }
+  if (o.cpuEngine && o.memoryMode) {
+    fprintf(stderr, "xio-ublk: the cpu engine needs --memory-mode 0\n");
     return nullptr;
   }
   if (o.nvmeQueueSize < 2 || o.nvmeQueueSize > 4096) {

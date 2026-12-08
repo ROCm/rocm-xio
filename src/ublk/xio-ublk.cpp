@@ -469,10 +469,12 @@ int serve(const Options& o, BackendFactory* factory) {
   }
 
   if (started) {
+    const char* kind = o.backend == "ram" ? "ram"
+                       : o.be.cpuEngine   ? "nvme/cpu"
+                                          : "nvme/gpu";
     printf("xio-ublk: /dev/ublkb%u ready (%s backend, %u queue%s, depth %u, "
            "%llu bytes, %u-byte blocks)\n",
-           devId, o.backend.c_str(), o.queues, o.queues == 1 ? "" : "s",
-           o.depth,
+           devId, kind, o.queues, o.queues == 1 ? "" : "s", o.depth,
            static_cast<unsigned long long>(shared.geometry.capacityBytes),
            shared.geometry.lbaSize);
     fflush(stdout);
@@ -519,6 +521,8 @@ void usage(FILE* out) {
           "(default 32)\n"
           "  -m, --max-io-size BYTES   largest request, a multiple of 4096 up\n"
           "                            to 512k (default 128k)\n"
+          "  -e, --engine NAME         gpu (default) or cpu: what drives the\n"
+          "                            NVMe queue and doorbell (nvme backend)\n"
           "  -g, --gpu-id N            HIP device index (default 0)\n"
           "      --nvme-queue-id N     NVMe queue for ublk queue 0; queue k\n"
           "                            uses N-k (default 0: highest queue "
@@ -578,6 +582,7 @@ int parseArgs(int argc, char** argv, Options* o) {
     {"queues", required_argument, nullptr, 'q'},
     {"depth", required_argument, nullptr, 'd'},
     {"max-io-size", required_argument, nullptr, 'm'},
+    {"engine", required_argument, nullptr, 'e'},
     {"gpu-id", required_argument, nullptr, 'g'},
     {"nvme-queue-id", required_argument, nullptr, OPT_NVME_QID},
     {"nvme-queue-size", required_argument, nullptr, OPT_NVME_QSIZE},
@@ -588,8 +593,8 @@ int parseArgs(int argc, char** argv, Options* o) {
   };
 
   int c;
-  while ((c = getopt_long(argc, argv, "b:c:n:q:d:m:g:h", longOpts, nullptr)) !=
-         -1) {
+  while ((c = getopt_long(argc, argv, "b:c:n:q:d:m:e:g:h", longOpts,
+                          nullptr)) != -1) {
     uint64_t v = 0;
     bool ok = true;
     switch (c) {
@@ -614,6 +619,10 @@ int parseArgs(int argc, char** argv, Options* o) {
       case 'm':
         ok = parseNumber(optarg, 512 * 1024, &v) && v && v % 4096 == 0;
         o->maxIoBytes = static_cast<unsigned>(v);
+        break;
+      case 'e':
+        ok = !strcmp(optarg, "gpu") || !strcmp(optarg, "cpu");
+        o->be.cpuEngine = !strcmp(optarg, "cpu");
         break;
       case 'g':
         ok = parseNumber(optarg, INT_MAX, &v);
@@ -649,6 +658,11 @@ int parseArgs(int argc, char** argv, Options* o) {
   }
   if (optind < argc) {
     fprintf(stderr, "xio-ublk: unexpected argument '%s'\n", argv[optind]);
+    return -EINVAL;
+  }
+  if (o->be.cpuEngine && o->depth >= o->be.nvmeQueueSize) {
+    fprintf(stderr, "xio-ublk: the cpu engine needs --depth below "
+                    "--nvme-queue-size\n");
     return -EINVAL;
   }
   if (o->backend != "nvme" && o->backend != "ram") {

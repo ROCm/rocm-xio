@@ -24,6 +24,7 @@ struct BackendOptions {
   unsigned nvmeQueueId = 0;     /* 0 = auto (max_qid - ublk queue index) */
   unsigned nvmeQueueSize = 64;  /* NVMe SQ/CQ entries (nvme backend) */
   unsigned memoryMode = 0;      /* XIO_MEM_MODE_* (nvme backend) */
+  bool cpuEngine = false;       /* CPU, not GPU, drives the NVMe queue */
   uint64_t ramBytes = 64 << 20; /* Capacity (ram backend) */
 };
 

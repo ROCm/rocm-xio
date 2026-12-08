@@ -630,7 +630,13 @@ if(XIO_BUILD_UBLK)
     ${UBLK_DIR}/ublk-backend-nvme.cpp
     ${RXIO_SHIM_DIR}/rocm-xio-hip.hip
   )
-  set_target_properties(xio-ublk PROPERTIES LINKER_LANGUAGE HIP)
+  # hip::device adds HIP-only flags, so every source must use hipcc.
+  set_source_files_properties(
+    ${UBLK_DIR}/xio-ublk.cpp
+    ${UBLK_DIR}/ublk-backend-ram.cpp
+    ${UBLK_DIR}/ublk-backend-nvme.cpp
+    PROPERTIES LANGUAGE HIP
+  )
 
   target_compile_options(xio-ublk PRIVATE
     -Wall
