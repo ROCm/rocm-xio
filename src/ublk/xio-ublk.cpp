@@ -31,6 +31,7 @@
 #include <liburing.h>
 #include <linux/ublk_cmd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ublk-backend.h"
@@ -50,6 +51,7 @@ struct Options {
   std::string backend = "nvme";
   BackendOptions be;
   int devId = -1;
+  std::string name; /* /dev/xio-<name>; empty selects ublk<N> */
   unsigned queues = 1;
   unsigned depth = 32;
   unsigned maxIoBytes = 128 * 1024;
@@ -384,6 +386,30 @@ int openCharDev(uint32_t devId) {
   return -e;
 }
 
+/**
+ * The ublk driver only offers the fixed name ublkb<N>, so give the device
+ * a recognisable alias. A dangling alias left by a crashed server is
+ * replaced; one that still resolves belongs to a live device.
+ */
+int createAlias(const std::string& alias, uint32_t devId) {
+  char target[32];
+  snprintf(target, sizeof(target), "ublkb%u", devId);
+  struct stat st;
+  if (lstat(alias.c_str(), &st) == 0) {
+    if (!S_ISLNK(st.st_mode) || stat(alias.c_str(), &st) == 0) {
+      fprintf(stderr, "xio-ublk: %s is already in use\n", alias.c_str());
+      return -EEXIST;
+    }
+    unlink(alias.c_str());
+  }
+  if (symlink(target, alias.c_str()) < 0) {
+    int e = errno;
+    fprintf(stderr, "xio-ublk: symlink %s: %s\n", alias.c_str(), strerror(e));
+    return -e;
+  }
+  return 0;
+}
+
 int serve(const Options& o, BackendFactory* factory) {
   sigset_t sigs;
   sigemptyset(&sigs);
@@ -468,19 +494,30 @@ int serve(const Options& o, BackendFactory* factory) {
       started = true;
   }
 
+  std::string alias = "/dev/xio-" + (o.name.empty()
+                                       ? "ublk" + std::to_string(devId)
+                                       : o.name);
+  bool aliased = false;
   if (started) {
+    rc = createAlias(alias, devId);
+    aliased = rc == 0;
+  }
+
+  if (aliased) {
     const char* kind = o.backend == "ram" ? "ram"
                        : o.be.cpuEngine   ? "nvme/cpu"
                                           : "nvme/gpu";
-    printf("xio-ublk: /dev/ublkb%u ready (%s backend, %u queue%s, depth %u, "
-           "%llu bytes, %u-byte blocks)\n",
-           devId, kind, o.queues, o.queues == 1 ? "" : "s", o.depth,
+    printf("xio-ublk: %s -> /dev/ublkb%u ready (%s backend, %u queue%s, "
+           "depth %u, %llu bytes, %u-byte blocks)\n",
+           alias.c_str(), devId, kind, o.queues, o.queues == 1 ? "" : "s",
+           o.depth,
            static_cast<unsigned long long>(shared.geometry.capacityBytes),
            shared.geometry.lbaSize);
     fflush(stdout);
     int sig = 0;
     sigwait(&sigs, &sig);
-    printf("xio-ublk: %s, removing /dev/ublkb%u\n", strsignal(sig), devId);
+    printf("xio-ublk: %s, removing %s\n", strsignal(sig), alias.c_str());
+    unlink(alias.c_str());
   }
 
   /* STOP_DEV returns once the block device is gone and every request
@@ -515,6 +552,8 @@ void usage(FILE* out) {
           "  -c, --controller PATH     NVMe controller node, e.g. /dev/nvme1\n"
           "                            (nvme backend)\n"
           "  -n, --dev-id N            ublk device number (default: auto)\n"
+          "  -N, --name NAME           alias the device as /dev/xio-NAME\n"
+          "                            (default: ublk<dev-id>)\n"
           "  -q, --queues N            ublk queues, one thread each "
           "(default 1)\n"
           "  -d, --depth N             ublk queue depth, power of two "
@@ -579,6 +618,7 @@ int parseArgs(int argc, char** argv, Options* o) {
     {"backend", required_argument, nullptr, 'b'},
     {"controller", required_argument, nullptr, 'c'},
     {"dev-id", required_argument, nullptr, 'n'},
+    {"name", required_argument, nullptr, 'N'},
     {"queues", required_argument, nullptr, 'q'},
     {"depth", required_argument, nullptr, 'd'},
     {"max-io-size", required_argument, nullptr, 'm'},
@@ -593,7 +633,7 @@ int parseArgs(int argc, char** argv, Options* o) {
   };
 
   int c;
-  while ((c = getopt_long(argc, argv, "b:c:n:q:d:m:e:g:h", longOpts,
+  while ((c = getopt_long(argc, argv, "b:c:n:N:q:d:m:e:g:h", longOpts,
                           nullptr)) != -1) {
     uint64_t v = 0;
     bool ok = true;
@@ -607,6 +647,14 @@ int parseArgs(int argc, char** argv, Options* o) {
       case 'n':
         ok = parseNumber(optarg, INT_MAX, &v);
         o->devId = static_cast<int>(v);
+        break;
+      case 'N':
+        o->name = optarg;
+        ok = !o->name.empty() && o->name.size() <= 64 &&
+             o->name.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
+                                       "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                       "0123456789._-") == std::string::npos &&
+             o->name[0] != '.';
         break;
       case 'q':
         ok = parseNumber(optarg, UBLK_MAX_NR_QUEUES, &v) && v >= 1;

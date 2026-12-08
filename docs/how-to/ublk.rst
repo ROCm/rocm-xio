@@ -10,7 +10,7 @@ Use the rocm-xio ublk server
 
 ``xio-ublk`` is a `ublk
 <https://docs.kernel.org/block/ublk.html>`_ server that presents an NVMe
-namespace as an ordinary Linux block device, ``/dev/ublkbN``, while the
+namespace as an ordinary Linux block device, ``/dev/xio-ublkN``, while the
 I/O itself is issued by the GPU through :ref:`nvme-ep`.  Anything that
 can use a block device (``fio``, ``dd``, a filesystem) can then drive
 the GPU-to-NVMe path without linking against rocm-xio.
@@ -77,6 +77,12 @@ Options
    * - ``--dev-id``
      - auto
      - ublk device number ``N`` in ``/dev/ublkbN``.
+   * - ``--name``
+     - ``ublkN``
+     - Alias for the block device.  The ublk driver always names the
+       device ``/dev/ublkbN`` and has no way to register another name,
+       so the server creates the symlink ``/dev/xio-NAME`` to it and
+       removes it on shutdown.
    * - ``--queues``
      - ``1``
      - Number of ublk queues.  Each one takes a thread, an NVMe I/O
@@ -150,13 +156,13 @@ in the foreground:
 
 .. code-block:: text
 
-   xio-ublk: /dev/ublkb0 ready (nvme/gpu backend, 1 queue, depth 32, ...)
+   xio-ublk: /dev/xio-ublk0 -> /dev/ublkb0 ready (nvme/gpu backend, ...)
 
 Drive it from another terminal with any block I/O tool:
 
 .. code-block:: bash
 
-   sudo fio --name=ublk --filename=/dev/ublkb0 --direct=1 \
+   sudo fio --name=ublk --filename=/dev/xio-ublk0 --direct=1 \
      --rw=randread --bs=4k --iodepth=16 --ioengine=io_uring \
      --runtime=15 --time_based=1
 
@@ -171,11 +177,11 @@ another server with the ``cpu`` engine and a different NVMe queue ID:
        --controller /dev/nvme1 \
        --engine cpu \
        --nvme-queue-id 31 \
-       --dev-id 1
+       --name cpu
 
 Stop a server with ``Ctrl-C`` or ``SIGTERM``.  It waits for
-outstanding requests, removes ``/dev/ublkbN``, and returns the NVMe
-queues to the kernel driver.
+outstanding requests, removes the block device and its alias, and
+returns the NVMe queues to the kernel driver.
 
 Limitations
 ===========
