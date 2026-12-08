@@ -1258,3 +1258,14 @@ pipelining
 randwrite
 rpath
 vtable
+
+# ===== ublk server =====
+ublk
+UBLK
+ublkb
+ublkbN
+liburing
+SIGTERM
+frontend
+drv
+del

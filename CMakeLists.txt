@@ -601,6 +601,76 @@ endif()
 endif() # BUILD_CLIENTS
 
 #-----------------------------------------------------------------------------
+# xio-ublk: ublk server backed by nvme-ep (optional, requires liburing)
+#-----------------------------------------------------------------------------
+option(XIO_BUILD_UBLK
+  "Build the xio-ublk block device server (requires liburing)"
+  OFF)
+
+if(XIO_BUILD_UBLK)
+  find_package(PkgConfig REQUIRED)
+  find_package(Threads REQUIRED)
+  pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
+
+  include(CheckIncludeFileCXX)
+  check_include_file_cxx("linux/ublk_cmd.h" HAVE_UBLK_CMD_H)
+  if(NOT HAVE_UBLK_CMD_H)
+    message(FATAL_ERROR
+      "XIO_BUILD_UBLK requires linux/ublk_cmd.h "
+      "(kernel UAPI headers 6.4 or newer)")
+  endif()
+
+  set(UBLK_DIR ${PROJECT_SOURCE_DIR}/src/ublk)
+  # The NVMe queue shim is shared with the fio engine.
+  set(RXIO_SHIM_DIR ${PROJECT_SOURCE_DIR}/docker/rocm-xio-engine)
+
+  add_executable(xio-ublk
+    ${UBLK_DIR}/xio-ublk.cpp
+    ${UBLK_DIR}/ublk-backend-ram.cpp
+    ${UBLK_DIR}/ublk-backend-nvme.cpp
+    ${RXIO_SHIM_DIR}/rocm-xio-hip.hip
+  )
+  set_target_properties(xio-ublk PROPERTIES LINKER_LANGUAGE HIP)
+
+  target_compile_options(xio-ublk PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    $<$<COMPILE_LANGUAGE:HIP>:-fgpu-rdc>
+  )
+
+  target_include_directories(xio-ublk PRIVATE
+    ${UBLK_DIR}
+    ${RXIO_SHIM_DIR}
+    ${INCLUDE_DIR}
+    ${COMMON_DIR}
+    ${ENDPOINTS_COMMON_DIR}
+  )
+  foreach(ep ${VALID_ENDPOINTS})
+    target_include_directories(xio-ublk PRIVATE
+      ${ENDPOINTS_DIR}/${ep})
+  endforeach()
+
+  target_link_libraries(xio-ublk PRIVATE
+    rocm-xio
+    hip::host
+    hip::device
+    hsa-runtime64::hsa-runtime64
+    PkgConfig::LIBURING
+    Threads::Threads
+  )
+
+  if(NOT BUILD_SHARED_LIBS)
+    target_link_options(xio-ublk PRIVATE -fgpu-rdc)
+  endif()
+
+  install(TARGETS xio-ublk
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    COMPONENT rocm-xio-ublk
+  )
+endif() # XIO_BUILD_UBLK
+
+#-----------------------------------------------------------------------------
 # Install configuration
 #-----------------------------------------------------------------------------
 

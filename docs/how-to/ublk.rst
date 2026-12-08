@@ -1,0 +1,167 @@
+.. meta::
+  :description: Serve GPU-initiated NVMe I/O as a Linux block device with ublk
+  :keywords: ROCm, documentation, XIO, ublk, NVMe, block device, GPU
+
+.. _ublk:
+
+****************************
+Use the rocm-xio ublk server
+****************************
+
+``xio-ublk`` is a `ublk
+<https://docs.kernel.org/block/ublk.html>`_ server that presents an NVMe
+namespace as an ordinary Linux block device, ``/dev/ublkbN``, while the
+I/O itself is issued by the GPU through :ref:`nvme-ep`.  Anything that
+can use a block device (``fio``, ``dd``, a filesystem) can then drive
+the GPU-to-NVMe path without linking against rocm-xio.
+
+Each ublk queue is served by one thread that owns one NVMe I/O queue
+and one ``gpuKernelPersistent`` instance.  The thread receives block
+requests from the ublk driver over ``io_uring``, posts them to the GPU
+work ring, and commits the results.  This is the same queue model as
+the :ref:`fio engine <fio-engine>`, and the two share their NVMe queue
+setup code.
+
+.. note::
+
+   ``xio-ublk`` is new and has only been compiled, not yet validated on
+   hardware.  Treat the namespace it serves as scratch storage.
+
+Prerequisites
+=============
+
+* Linux 6.4 or newer with ``ublk_drv`` (``sudo modprobe ublk_drv``)
+* ``liburing`` development files (``apt install liburing-dev``)
+* For the ``nvme`` backend: everything the fio engine needs, namely the
+  rocm-xio kernel module (see :ref:`kernel-module`), a supported AMD
+  GPU, and a non-mounted NVMe controller node
+
+Build
+=====
+
+The server is optional and off by default:
+
+.. code-block:: bash
+
+   cmake -S . -B build -DXIO_BUILD_UBLK=ON
+   cmake --build build --target xio-ublk -j "$(nproc)"
+
+Options
+=======
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 14 58
+
+   * - Option
+     - Default
+     - Description
+   * - ``--backend``
+     - ``nvme``
+     - ``nvme`` for GPU-initiated NVMe I/O, or ``ram`` for a RAM disk
+       that needs no GPU or NVMe hardware.
+   * - ``--controller``
+     - none
+     - NVMe **controller** node such as ``/dev/nvme1``, not a namespace
+       path.  Required by the ``nvme`` backend.  Namespace 1 is served.
+   * - ``--dev-id``
+     - auto
+     - ublk device number ``N`` in ``/dev/ublkbN``.
+   * - ``--queues``
+     - ``1``
+     - Number of ublk queues.  Each one takes a thread, an NVMe I/O
+       queue, and a persistent GPU kernel.
+   * - ``--depth``
+     - ``32``
+     - ublk queue depth.  Must be a power of two.
+   * - ``--max-io-size``
+     - ``128k``
+     - Largest request the block layer may send, a multiple of 4096 up
+       to 512K.  Sets the per-request buffer size.
+   * - ``--gpu-id``
+     - ``0``
+     - HIP device index.
+   * - ``--nvme-queue-id``
+     - ``0``
+     - NVMe queue ID for ublk queue 0; ublk queue ``k`` uses this value
+       minus ``k``.  ``0`` selects the highest queue IDs the controller
+       offers.
+   * - ``--nvme-queue-size``
+     - ``64``
+     - NVMe submission and completion queue entries.
+   * - ``--memory-mode``
+     - ``0``
+     - ``XIO_MEM_MODE_*`` flags for the NVMe queues.  The data buffer
+       must stay in host memory, so bit 3
+       (``XIO_MEM_MODE_DATA_DEVICE``) is rejected.
+   * - ``--ram-size``
+     - ``64m``
+     - Capacity of the ``ram`` backend.
+
+Run
+===
+
+.. warning::
+
+   The ``nvme`` backend takes NVMe hardware queues away from the kernel
+   driver.  Only target a non-mounted drive, and identify it by its
+   stable ``/dev/disk/by-id/`` name before resolving the controller
+   node.  Pointing ``--controller`` at the drive that holds a mounted
+   filesystem **will corrupt it**.
+
+Check the ublk frontend without any GPU or NVMe hardware:
+
+.. code-block:: bash
+
+   sudo modprobe ublk_drv
+   sudo ./build/xio-ublk --backend ram --ram-size 256m --queues 2
+
+Serve an NVMe namespace through the GPU.  The example uses the spare
+MTR SLC drive at ``/dev/nvme1`` with ``--nvme-queue-id 32``, the
+known-good value for that controller:
+
+.. code-block:: bash
+
+   sudo LD_LIBRARY_PATH=/opt/rocm/lib \
+     HSA_FORCE_FINE_GRAIN_PCIE=1 \
+     ./build/xio-ublk \
+       --controller /dev/nvme1 \
+       --nvme-queue-id 32 \
+       --depth 32
+
+The server prints the block device name once it is ready and then runs
+in the foreground:
+
+.. code-block:: text
+
+   xio-ublk: /dev/ublkb0 ready (nvme backend, 1 queue, depth 32, ...)
+
+Drive it from another terminal with any block I/O tool:
+
+.. code-block:: bash
+
+   sudo fio --name=ublk --filename=/dev/ublkb0 --direct=1 \
+     --rw=randread --bs=4k --iodepth=16 --ioengine=io_uring \
+     --runtime=15 --time_based=1
+
+Stop the server with ``Ctrl-C`` or ``SIGTERM``.  It waits for
+outstanding requests, removes ``/dev/ublkbN``, and returns the NVMe
+queues to the kernel driver.
+
+Limitations
+===========
+
+* Only read and write are implemented.  The device does not advertise
+  discard, write-zeroes, or a volatile write cache, so the block layer
+  never sends a flush.  Data written to a drive that has a volatile
+  write cache is therefore not guaranteed durable across power loss.
+* The persistent GPU kernel does not report the NVMe completion status,
+  so a failed NVMe command is reported to the block layer as success.
+* The ublk driver copies each request between its pages and the
+  server's host data buffer.  GPU VRAM data buffers and ublk zero-copy
+  are not supported.
+* Each queue's persistent kernel executes one NVMe command at a time,
+  so throughput scales with ``--queues`` rather than ``--depth``.
+* Only namespace 1 is served, and ublk user recovery is not
+  implemented: if the server exits abnormally, delete the stale device
+  with ``ublk del`` or by reloading ``ublk_drv``.

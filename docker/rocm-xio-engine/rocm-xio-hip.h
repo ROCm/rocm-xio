@@ -82,6 +82,12 @@ int rxio_copy_from_gpu(struct rxio_queue_ctx* ctx, void* dst, size_t len,
 int rxio_copy_to_gpu(struct rxio_queue_ctx* ctx, const void* src, size_t len,
                      int slot);
 
+/*
+ * rxio_host_buf — CPU address of a slot's data buffer, or NULL when the
+ * data buffer lives in GPU VRAM (XIO_MEM_MODE_DATA_DEVICE).
+ */
+void* rxio_host_buf(struct rxio_queue_ctx* ctx, int slot);
+
 /* rxio_teardown — quiesce resume, delete queue, free GPU resources. */
 void rxio_teardown(struct rxio_queue_ctx* ctx);
 
