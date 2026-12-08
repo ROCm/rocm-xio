@@ -183,12 +183,6 @@ struct rxio_queue_ctx {
   uint32_t cons_idx; /* CPU consumer (reap) index */
   bool persistent;
 
-  /* CPU-driven queue state (rxio_cpu_post / rxio_cpu_reap) */
-  uint16_t cpu_sq_tail;
-  uint16_t cpu_cq_head;
-  uint16_t cpu_phase;
-  uint16_t cpu_inflight;
-
   char ns_path[256];
   bool quiesced;
 };
@@ -202,8 +196,6 @@ extern "C" struct rxio_queue_ctx* rxio_ctx_alloc(void) {
   if (ctx) {
     ctx->kmod_fd = -1;
     ctx->nvme_fd = -1;
-    /* NVMe spec §4.6: first CQE after queue creation has phase bit = 1. */
-    ctx->cpu_phase = 1;
   }
   return ctx;
 }
@@ -573,12 +565,6 @@ extern "C" int rxio_copy_to_gpu(struct rxio_queue_ctx* ctx, const void* src,
   return 0;
 }
 
-extern "C" void* rxio_host_buf(struct rxio_queue_ctx* ctx, int slot) {
-  if (!ctx || !ctx->data_buf.hostPtr || ctx->data_buf.isDeviceMemory)
-    return nullptr;
-  return (uint8_t*)ctx->data_buf.hostPtr + (size_t)slot * ctx->single_buf_size;
-}
-
 /* ------------------------------------------------------------------ */
 /* Persistent-kernel API                                               */
 /* ------------------------------------------------------------------ */
@@ -717,66 +703,6 @@ extern "C" void rxio_stop_persistent(struct rxio_queue_ctx* ctx) {
     ctx->stop_flag_cpu = nullptr;
     ctx->stop_flag_gpu = nullptr;
   }
-}
-
-/* ------------------------------------------------------------------ */
-/* CPU-driven queue API                                                */
-/* ------------------------------------------------------------------ */
-
-extern "C" int rxio_cpu_post(struct rxio_queue_ctx* ctx, uint64_t lba,
-                             uint32_t lbas, int is_write, int slot) {
-  if (ctx->persistent || !ctx->bar0_cpu || !ctx->qi.sq_virt)
-    return -EINVAL;
-  if (ctx->cpu_inflight >= ctx->queue_size - 1)
-    return -ENOSPC;
-
-  const xio::nvme_ep::nvmeBufferParams& bp = ctx->buf_params_template;
-  size_t buf_off = (size_t)slot * ctx->single_buf_size;
-  uint32_t page_off = (uint32_t)(buf_off / NVME_PAGE_SIZE);
-  uint64_t base_addr = bp.readPagePhysAddrs ? bp.readPagePhysAddrs[page_off]
-                                            : bp.readBufferDma + buf_off;
-
-  xio::nvme_ep::sqeType sqe = {};
-  sqe.opcode = is_write ? nvme_cmd_write : nvme_cmd_read;
-  sqe.command_id = (uint16_t)(slot + 1);
-  sqe.nsid = ctx->nsid;
-  /* The PRP list for each slot was written once by rxio_prp_prefill. */
-  uint64_t prp_dma = ctx->prp_page_dmas_cpu ? ctx->prp_page_dmas_cpu[slot] : 0;
-  xio::nvme_ep::calculatePrps(base_addr, (size_t)lbas * ctx->lba_size, &sqe,
-                              nullptr, prp_dma, bp.readPagePhysAddrs, page_off);
-  xio::nvme_ep::sqeSetup(&sqe, lba, lbas);
-
-  memcpy((xio::nvme_ep::sqeType*)ctx->qi.sq_virt + ctx->cpu_sq_tail, &sqe,
-         sizeof(sqe));
-  ctx->cpu_sq_tail = (uint16_t)((ctx->cpu_sq_tail + 1) % ctx->queue_size);
-  ctx->cpu_inflight++;
-
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  *(volatile uint32_t*)((uint8_t*)ctx->bar0_cpu +
-                        ctx->doorbell.doorbellOffset) = ctx->cpu_sq_tail;
-  return 0;
-}
-
-extern "C" int rxio_cpu_reap(struct rxio_queue_ctx* ctx, int* slot,
-                             int* nvme_status) {
-  if (!ctx->cpu_inflight)
-    return 0;
-  volatile xio::nvme_ep::cqeType* cqe =
-    (volatile xio::nvme_ep::cqeType*)ctx->qi.cq_virt + ctx->cpu_cq_head;
-  uint16_t status = cqe->status;
-  if (NVME_CQE_STATUS_PHASE(status) != ctx->cpu_phase)
-    return 0;
-
-  *slot = (int)cqe->command_id - 1;
-  *nvme_status = status >> 1;
-
-  ctx->cpu_cq_head = (uint16_t)((ctx->cpu_cq_head + 1) % ctx->queue_size);
-  if (ctx->cpu_cq_head == 0)
-    ctx->cpu_phase ^= 1;
-  ctx->cpu_inflight--;
-  *(volatile uint32_t*)((uint8_t*)ctx->bar0_cpu + ctx->doorbell.doorbellOffset +
-                        xio::nvme_ep::doorBellStride) = ctx->cpu_cq_head;
-  return 1;
 }
 
 /* ------------------------------------------------------------------ */

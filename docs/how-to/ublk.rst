@@ -1,208 +1,230 @@
 .. meta::
-  :description: Serve GPU-initiated NVMe I/O as a Linux block device with ublk
-  :keywords: ROCm, documentation, XIO, ublk, NVMe, block device, GPU
+  :description: Share a user-space NVMe drive with ublk, CPU and GPU clients
+  :keywords: ROCm, documentation, XIO, SPDK, ublk, NVMe, queue, doorbell, GPU
 
 .. _ublk:
 
-****************************
-Use the rocm-xio ublk server
-****************************
+*****************************************
+Share an NVMe drive through SPDK and ublk
+*****************************************
 
-``xio-ublk`` is a `ublk
-<https://docs.kernel.org/block/ublk.html>`_ server that presents an NVMe
-namespace as an ordinary Linux block device, ``/dev/xio-ublkN``, while the
-I/O itself is issued by the GPU through :ref:`nvme-ep`.  Anything that
-can use a block device (``fio``, ``dd``, a filesystem) can then drive
-the GPU-to-NVMe path without linking against rocm-xio.
+In this mode the NVMe controller is taken away from the kernel NVMe
+driver and owned by one user-space process, ``xio-spdk-tgt``, which is
+an `SPDK <https://spdk.io>`_ target.  The target then shares the drive
+three ways at once:
 
-Each ublk queue is served by one thread that owns one NVMe I/O queue
-and its doorbells.  The thread receives block requests from the ublk
-driver over ``io_uring``, has them executed on its NVMe queue, and
-commits the results.  Two engines can drive that queue:
+* **Classic block access.**  SPDK's `ublk
+  <https://docs.kernel.org/block/ublk.html>`_ target exposes a namespace
+  as ``/dev/ublkbN``, so filesystems, ``fio``, and any other block
+  consumer keep working through the kernel.
+* **User-space queues.**  A management API hands an NVMe I/O queue pair
+  and its doorbells to another process.  That process builds commands,
+  rings the doorbells in BAR0, and reaps completions itself, with no
+  system call on the I/O path.
+* **GPU-initiated I/O.**  The same API gives a queue pair to a process
+  that passes it to nvme-ep's persistent GPU kernel, so the GPU issues
+  the commands.
 
-* ``gpu`` -- a ``gpuKernelPersistent`` instance builds the commands,
-  rings the doorbells, and polls for completions.  This is the same
-  queue model as the :ref:`fio engine <fio-engine>`.
-* ``cpu`` -- the queue thread does the same work itself from user
-  space, writing to the queue memory and the mapped BAR0 doorbells
-  without entering the kernel NVMe driver.
+Unlike the :ref:`fio engine <fio-engine>`, this mode does not use the
+rocm-xio kernel module: nothing is borrowed from the kernel NVMe driver,
+because that driver no longer owns the device.
 
-Both engines share their NVMe queue setup code with the fio engine, and
-both leave the remaining NVMe queues to the kernel driver, so the
-kernel block device, a ``cpu`` server, and a ``gpu`` server can use the
-same drive at the same time.
+How queues are handed out
+=========================
 
-.. note::
+The NVMe controller can only perform DMA on memory that the process
+owning it has made known to the IOMMU, so a client and the target have
+to agree on memory before they can agree on a queue.
 
-   ``xio-ublk`` is new.  It has been exercised on one drive and one
-   kernel only, so treat the namespace it serves as scratch storage.
+1. The client allocates memory backed by 2 MiB hugepages as a ``memfd``
+   and calls ``xio_mem_register``.  The target maps the same pages,
+   registers them with SPDK for DMA, and returns the address the
+   controller must use for each 2 MiB chunk.
+2. The client chooses where in that memory its submission and
+   completion rings live and calls ``xio_queue_alloc``.  The target
+   creates the queue pair on the controller with those rings and
+   returns the NVMe queue ID and the BAR0 offsets of the two doorbells.
+   SPDK never submits to or polls this queue pair.
+3. The client maps BAR0 through sysfs and starts issuing I/O.  Data
+   buffers and PRP lists also live in the registered memory.
+4. ``xio_queue_free`` and ``xio_mem_unregister`` give everything back.
+   If a client exits without doing so, the target notices within a
+   second and reclaims its queues and memory.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - RPC method
+     - Purpose
+   * - ``xio_mem_register``
+     - Parameters ``path``, ``size`` and optional ``pid``.  Maps a
+       hugepage-backed file for DMA; returns ``mem_id`` and one
+       ``iovas`` entry per ``chunk_size`` bytes.
+   * - ``xio_mem_unregister``
+     - Parameter ``mem_id``.  Fails while queues still use the memory.
+   * - ``xio_queue_alloc``
+     - Parameters ``bdev``, ``mem_id``, ``sq_offset``, ``cq_offset``,
+       ``qsize`` and optional ``pid``.  Returns ``queue_id``, ``qid``,
+       ``traddr``, ``sq_doorbell``, ``cq_doorbell``, ``nsid``,
+       ``lba_size``, ``num_lbas`` and ``max_xfer_size``.
+   * - ``xio_queue_free``
+     - Parameter ``queue_id``.
+   * - ``xio_get_queues``
+     - Lists the queue pairs currently handed out and their owners.
+   * - ``xio_ublk_alias``
+     - Parameters ``ublk_id`` and optional ``name``.  Creates the
+       symlink ``/dev/xio-NAME`` (default ``/dev/xio-ublkN``) to
+       ``/dev/ublkbN`` and returns its path.
+   * - ``xio_ublk_unalias``
+     - Parameter ``path``.  Removes an alias.
+
+The methods are served on the target's ordinary SPDK JSON-RPC socket
+next to the stock ``bdev_nvme_*`` and ``ublk_*`` methods.
 
 Prerequisites
 =============
 
-* Linux 6.4 or newer with ``ublk_drv`` (``sudo modprobe ublk_drv``)
-* ``liburing`` development files (``apt install liburing-dev``)
-* For the ``nvme`` backend: everything the fio engine needs, namely the
-  rocm-xio kernel module (see :ref:`kernel-module`), a supported AMD
-  GPU, and a non-mounted NVMe controller node
+* An SPDK build with ublk support (``./configure --with-ublk``).  SPDK
+  itself is not patched.
+* Linux 6.0 or newer with ``ublk_drv``, and ``vfio-pci``.
+* 2 MiB hugepages for the target and for every client.
+* For the GPU engine: a supported AMD GPU and the ROCm HIP runtime.
+* An NVMe drive that is not mounted and can be unbound from the kernel
+  NVMe driver.
+
+.. warning::
+
+   Unbinding a drive from the kernel NVMe driver removes its block
+   devices from the system.  Identify the drive by its stable
+   ``/dev/disk/by-id/`` name and PCI address first, and never do this
+   to a drive that holds a mounted filesystem.
 
 Build
 =====
 
-The server is optional and off by default:
+.. code-block:: bash
+
+   export PKG_CONFIG_PATH=/path/to/spdk/build/lib/pkgconfig
+   cmake -S . -B build -DXIO_BUILD_SPDK=ON
+   cmake --build build --target xio-spdk-tgt xio-spdk-io -j "$(nproc)"
+
+Start the target
+================
+
+Reserve hugepages and move only the chosen drive to ``vfio-pci`` with
+SPDK's setup script, then start the target restricted to that drive:
 
 .. code-block:: bash
 
-   cmake -S . -B build -DXIO_BUILD_UBLK=ON
-   cmake --build build --target xio-ublk -j "$(nproc)"
+   BDF=0000:81:00.0   # PCI address of the spare NVMe drive
 
-Options
-=======
+   sudo PCI_ALLOWED="$BDF" HUGEMEM=4096 /path/to/spdk/scripts/setup.sh
+   sudo modprobe ublk_drv
+
+   sudo ./build/xio-spdk-tgt -s 1024 -A "$BDF" &
+
+   RPC="sudo /path/to/spdk/scripts/rpc.py"
+   $RPC bdev_nvme_attach_controller -b Nvme0 -t PCIe -a "$BDF"
+
+Expose the namespace to the kernel for classic access:
+
+.. code-block:: bash
+
+   $RPC ublk_create_target
+   $RPC ublk_start_disk Nvme0n1 0 -q 2 -d 128
+   sudo ./scripts/xio-spdk-rpc xio_ublk_alias '{"ublk_id": 0}'
+   sudo fio --name=classic --filename=/dev/xio-ublk0 --direct=1 \
+     --ioengine=io_uring --rw=randread --bs=4k --iodepth=16 \
+     --runtime=15 --time_based=1
+
+The ublk driver always names its disks ``ublkbN`` and has no way to
+register another name, so ``xio_ublk_alias`` gives the disk a
+``/dev/xio-`` alias instead.  The target removes its aliases when it
+shuts down; an alias for a disk stopped earlier with ``ublk_stop_disk``
+dangles until then or until ``xio_ublk_unalias``.  ``scripts/xio-spdk-rpc``
+sends one ``xio_*`` request, which SPDK's ``rpc.py`` cannot do because
+it only knows SPDK's own methods.
+
+To return the drive to the kernel NVMe driver, stop the target and run
+``sudo /path/to/spdk/scripts/setup.sh reset``.
+
+Drive a queue from user space or from the GPU
+=============================================
+
+``xio-spdk-io`` is a client of the management API.  It obtains one
+queue pair and runs a workload on it with one of two engines.
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 14 58
+   :widths: 22 14 64
 
    * - Option
      - Default
      - Description
-   * - ``--backend``
-     - ``nvme``
-     - ``nvme`` for GPU-initiated NVMe I/O, or ``ram`` for a RAM disk
-       that needs no GPU or NVMe hardware.
-   * - ``--controller``
+   * - ``--bdev``
      - none
-     - NVMe **controller** node such as ``/dev/nvme1``, not a namespace
-       path.  Required by the ``nvme`` backend.  Namespace 1 is served.
-   * - ``--dev-id``
-     - auto
-     - ublk device number ``N`` in ``/dev/ublkbN``.
-   * - ``--name``
-     - ``ublkN``
-     - Alias for the block device.  The ublk driver always names the
-       device ``/dev/ublkbN`` and has no way to register another name,
-       so the server creates the symlink ``/dev/xio-NAME`` to it and
-       removes it on shutdown.
-   * - ``--queues``
-     - ``1``
-     - Number of ublk queues.  Each one takes a thread, an NVMe I/O
-       queue, and a persistent GPU kernel.
-   * - ``--depth``
-     - ``32``
-     - ublk queue depth.  Must be a power of two.
-   * - ``--max-io-size``
-     - ``128k``
-     - Largest request the block layer may send, a multiple of 4096 up
-       to 512K.  Sets the per-request buffer size.
+     - SPDK NVMe bdev to take a queue on, for example ``Nvme0n1``.
+   * - ``--socket``
+     - ``/var/tmp/spdk.sock``
+     - RPC socket of the target.
    * - ``--engine``
-     - ``gpu``
-     - What drives the NVMe queue and doorbells: ``gpu`` or ``cpu``.
-       The ``cpu`` engine needs ``--memory-mode 0`` and ``--depth``
-       below ``--nvme-queue-size``.
+     - ``cpu``
+     - ``cpu``: the calling thread builds SQEs, rings the doorbells and
+       polls the CQ.  ``gpu``: nvme-ep's persistent GPU kernel does.
+   * - ``--rw``
+     - ``verify``
+     - ``verify`` writes a pattern over the range, reads it back and
+       compares.  ``check`` only reads back and compares.  ``randread``
+       and ``randwrite`` run timed random I/O.
+   * - ``--bs``
+     - ``4k``
+     - I/O size, up to 1M or the controller's maximum transfer size.
+   * - ``--depth``
+     - ``16``
+     - Commands in flight.  Must be a power of two below ``--qsize``.
+   * - ``--qsize``
+     - ``64``
+     - Entries in the NVMe submission and completion queues.
+   * - ``--offset``, ``--size``
+     - ``0``, ``64m``
+     - Byte range on the device that the workload uses.
+   * - ``--runtime``
+     - ``10``
+     - Duration of the timed modes in seconds.
    * - ``--gpu-id``
      - ``0``
-     - HIP device index.  The ``cpu`` engine still uses the GPU runtime
-       to allocate and map the queue and data buffers.
-   * - ``--nvme-queue-id``
-     - ``0``
-     - NVMe queue ID for ublk queue 0; ublk queue ``k`` uses this value
-       minus ``k``.  ``0`` selects the highest queue IDs the controller
-       offers.
-   * - ``--nvme-queue-size``
-     - ``64``
-     - NVMe submission and completion queue entries.
-   * - ``--memory-mode``
-     - ``0``
-     - ``XIO_MEM_MODE_*`` flags for the NVMe queues.  The data buffer
-       must stay in host memory, so bit 3
-       (``XIO_MEM_MODE_DATA_DEVICE``) is rejected.
-   * - ``--ram-size``
-     - ``64m``
-     - Capacity of the ``ram`` backend.
-
-Run
-===
-
-.. warning::
-
-   The ``nvme`` backend takes NVMe hardware queues away from the kernel
-   driver.  Only target a non-mounted drive, and identify it by its
-   stable ``/dev/disk/by-id/`` name before resolving the controller
-   node.  Pointing ``--controller`` at the drive that holds a mounted
-   filesystem **will corrupt it**.
-
-Check the ublk frontend without any GPU or NVMe hardware:
+     - HIP device index for the ``gpu`` engine.
 
 .. code-block:: bash
 
-   sudo modprobe ublk_drv
-   sudo ./build/xio-ublk --backend ram --ram-size 256m --queues 2
+   # A user-space process on its own queue and doorbells
+   sudo ./build/xio-spdk-io --bdev Nvme0n1 --engine cpu \
+     --rw verify --bs 16k --size 256m --offset 1g
 
-Serve an NVMe namespace through the GPU.  The example uses the spare
-MTR SLC drive at ``/dev/nvme1`` with ``--nvme-queue-id 32``, the
-known-good value for that controller:
+   # A GPU kernel on another queue and doorbells
+   sudo LD_LIBRARY_PATH=/opt/rocm/lib HSA_FORCE_FINE_GRAIN_PCIE=1 \
+     ./build/xio-spdk-io --bdev Nvme0n1 --engine gpu \
+     --rw verify --bs 16k --size 256m --offset 2g
 
-.. code-block:: bash
-
-   sudo LD_LIBRARY_PATH=/opt/rocm/lib \
-     HSA_FORCE_FINE_GRAIN_PCIE=1 \
-     ./build/xio-ublk \
-       --controller /dev/nvme1 \
-       --nvme-queue-id 32 \
-       --depth 32
-
-The server prints the block device name once it is ready and then runs
-in the foreground:
-
-.. code-block:: text
-
-   xio-ublk: /dev/xio-ublk0 -> /dev/ublkb0 ready (nvme/gpu backend, ...)
-
-Drive it from another terminal with any block I/O tool:
-
-.. code-block:: bash
-
-   sudo fio --name=ublk --filename=/dev/xio-ublk0 --direct=1 \
-     --rw=randread --bs=4k --iodepth=16 --ioengine=io_uring \
-     --runtime=15 --time_based=1
-
-To serve the same drive from user space on a second queue, start
-another server with the ``cpu`` engine and a different NVMe queue ID:
-
-.. code-block:: bash
-
-   sudo LD_LIBRARY_PATH=/opt/rocm/lib \
-     HSA_FORCE_FINE_GRAIN_PCIE=1 \
-     ./build/xio-ublk \
-       --controller /dev/nvme1 \
-       --engine cpu \
-       --nvme-queue-id 31 \
-       --name cpu
-
-Stop a server with ``Ctrl-C`` or ``SIGTERM``.  It waits for
-outstanding requests, removes the block device and its alias, and
-returns the NVMe queues to the kernel driver.
+The ublk device, any number of ``cpu`` clients, and ``gpu`` clients can
+run at the same time; each client gets its own NVMe queue ID.  Keep
+writers on disjoint ranges, because nothing coordinates them.
 
 Limitations
 ===========
 
-* Only read and write are implemented.  The device does not advertise
-  discard, write-zeroes, or a volatile write cache, so the block layer
-  never sends a flush.  Data written to a drive that has a volatile
-  write cache is therefore not guaranteed durable across power loss.
-* The persistent GPU kernel does not report the NVMe completion status,
-  so with the ``gpu`` engine a failed NVMe command is reported to the
-  block layer as success.  The ``cpu`` engine reports failures as I/O
-  errors.
-* The ublk driver copies each request between its pages and the
-  server's host data buffer.  GPU VRAM data buffers and ublk zero-copy
-  are not supported.
-* With the ``gpu`` engine each queue's persistent kernel executes one
-  NVMe command at a time, so throughput scales with ``--queues`` rather
-  than ``--depth``.  The ``cpu`` engine keeps up to ``--depth`` commands
-  in flight.
-* A ``cpu`` engine queue thread polls for completions and uses a full
-  CPU core while requests are outstanding.
-* Only namespace 1 is served, and ublk user recovery is not
-  implemented: if the server exits abnormally, delete the stale device
-  with ``ublk del`` or by reloading ``ublk_drv``.
+* Every process that holds a BAR0 mapping can ring any queue's
+  doorbell, and a client chooses its own LBAs.  Clients must be
+  trusted; the API provides sharing, not isolation.
+* Controllers that advertise the Doorbell Buffer Config command are
+  refused, because SPDK switches them to shadow doorbells that a
+  client writing BAR0 would bypass.
+* Clients poll for completions and use a full CPU core while I/O is
+  outstanding.  Interrupts are not delivered to client queues.
+* The persistent GPU kernel executes one command at a time and does
+  not report the NVMe completion status, so the ``gpu`` engine reports
+  failed commands as successful and does not benefit from ``--depth``.
+* Data buffers are host hugepages.  GPU VRAM is not registered as a DMA
+  target in this mode.
+* A controller reset in the target is not coordinated with clients.

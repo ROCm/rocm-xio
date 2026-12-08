@@ -1259,13 +1259,29 @@ randwrite
 rpath
 vtable
 
-# ===== ublk server =====
+# ===== SPDK and ublk mode =====
 ublk
 UBLK
-ublkb
 ublkbN
-liburing
-SIGTERM
-frontend
+SPDK
+spdk
+tgt
+memfd
+iovas
+xfer
+traddr
+RPC
+RPCs
+HUGEMEM
+hugepage
+hugepages
+Nvme
+pid
+pkgconfig
+unregister
 drv
-del
+ublkb
+Config
+rpc
+ep's
+SPDK's

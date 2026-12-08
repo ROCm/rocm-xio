@@ -4,10 +4,11 @@
 
 ### Added
 
-- `xio-ublk`, an optional ublk server (`-DXIO_BUILD_UBLK=ON`) that exposes an
-  NVMe namespace as a `/dev/ublkbN` block device. Each ublk queue owns one NVMe
-  queue and its doorbells, driven either by the GPU through `nvme-ep` or by the
-  server thread from user space (`--engine cpu`).
+- SPDK mode (`-DXIO_BUILD_SPDK=ON`): `xio-spdk-tgt` owns an NVMe controller in
+  user space, serves it as a `/dev/ublkbN` block device through SPDK's ublk
+  target, and hands NVMe queue pairs and doorbells to other processes through
+  `xio_*` RPCs. `xio-spdk-io` drives such a queue from the CPU or from a GPU
+  kernel.
 
 ### Changed
 

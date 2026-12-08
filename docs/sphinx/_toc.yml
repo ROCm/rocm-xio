@@ -23,7 +23,7 @@ subtrees:
   - file: how-to/fio-engine
     title: Use the fio engine
   - file: how-to/ublk
-    title: Use the ublk server
+    title: Share an NVMe drive through SPDK and ublk
 
 - caption: Conceptual
   entries:
