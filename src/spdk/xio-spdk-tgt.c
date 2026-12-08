@@ -315,6 +315,18 @@ static bool xio_ring_fits(const struct xio_mem* m, uint64_t off,
          off / XIO_CHUNK_SIZE == (off + bytes - 1) / XIO_CHUNK_SIZE;
 }
 
+/* bdev_nvme names its bdevs <controller>n<nsid>, which is the only public
+ * link from a bdev back to its namespace. */
+static uint32_t xio_bdev_nsid(struct spdk_nvme_ctrlr* ctrlr, const char* bdev) {
+  const char* n = strrchr(bdev, 'n');
+  uint32_t nsid = n ? (uint32_t)strtoul(n + 1, NULL, 10) : 0;
+
+  if (nsid != 0 && spdk_nvme_ctrlr_is_active_ns(ctrlr, nsid)) {
+    return nsid;
+  }
+  return spdk_nvme_ctrlr_get_first_active_ns(ctrlr);
+}
+
 static void rpc_xio_queue_alloc(struct spdk_jsonrpc_request* request,
                                 const struct spdk_json_val* params) {
   struct rpc_queue_alloc req = {};
@@ -425,7 +437,7 @@ static void rpc_xio_queue_alloc(struct spdk_jsonrpc_request* request,
   m->queues++;
   TAILQ_INSERT_TAIL(&g_queues, q, link);
 
-  nsid = spdk_nvme_ctrlr_get_first_active_ns(ctrlr);
+  nsid = xio_bdev_nsid(ctrlr, q->bdev_name);
   ns = spdk_nvme_ctrlr_get_ns(ctrlr, nsid);
   stride = 4U << cap.bits.dstrd;
 
