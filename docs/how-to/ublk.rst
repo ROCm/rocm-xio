@@ -14,7 +14,7 @@ an `SPDK <https://spdk.io>`_ target.  The target then shares the drive
 three ways at once:
 
 * **Classic block access.**  SPDK's `ublk
-  <https://docs.kernel.org/block/ublk.html>`_ target exposes a namespace
+  <https://docs.kernel.org/block/ublk.html>`__ target exposes a namespace
   as ``/dev/ublkbN``, so filesystems, ``fio``, and any other block
   consumer keep working through the kernel.
 * **User-space queues.**  A management API hands an NVMe I/O queue pair
@@ -229,6 +229,8 @@ root of a checkout in the guest:
 Set ``XIO_SPDK_DIR`` to reuse an SPDK tree that is already built, and
 ``XIO_SPDK_TEST_GPU=1`` to add the ``gpu`` engine on a fleet whose QEMU
 and GPU server let a GPU kernel's doorbell write reach the NVMe drive.
+``scripts/test/qemu-tool-peer-mmio.xml`` is the fleet overlay that turns
+that on.
 
 Limitations
 ===========

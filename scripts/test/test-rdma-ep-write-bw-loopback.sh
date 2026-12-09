@@ -106,8 +106,8 @@ else
 fi
 
 # Verify the loopback IP is reachable on this host
-if ! ip addr show 2>/dev/null \
-    | grep -q "inet ${LOOPBACK_IP}/"; then
+if ! grep -q "inet ${LOOPBACK_IP}/" \
+    < <(ip addr show 2>/dev/null); then
     echo "SKIP: $LOOPBACK_IP not assigned to any" \
         "interface (run setup-rdma-loopback.sh)"
     exit 77

@@ -8,11 +8,12 @@
 # doorbells from user space. scripts/test/vm-guest-test-spdk.sh is the
 # whole test and runs the same way in any qemu-tool guest.
 #
-# The gpu engine is not run here. It needs three things a hosted run does
-# not have yet: device code that links for the guest's gfx1250 GPU, a QEMU
-# with vfio-user-pci x-peer-mmio and a rocjitsu that sends register stores
-# to it, both published, and a fleet that turns x-peer-mmio on. The script
-# takes XIO_SPDK_TEST_GPU=1 once they exist.
+# The gpu engine is not run here. It needs two things a hosted run does
+# not have yet: device code that links for the guest's gfx1250 GPU, and
+# published images of a QEMU with vfio-user-pci x-peer-mmio and a rocjitsu
+# that sends register stores to it. With those, layer
+# scripts/test/qemu-tool-peer-mmio.xml on the fleet and set
+# XIO_SPDK_TEST_GPU=1 for the script.
 
 name: test-vm-spdk
 

@@ -180,8 +180,8 @@ setup_vendor() {
   local ip_bare="${nic_ip%%/*}"
 
   # IP and static neighbor
-  if ! ip addr show "${nic_if}" \
-      | grep -q "${ip_bare}"; then
+  if ! grep -q "${ip_bare}" \
+      < <(ip addr show "${nic_if}"); then
     echo "Adding ${nic_ip} to ${nic_if}..."
     ip addr add "${nic_ip}" \
       dev "${nic_if}" 2>/dev/null || true

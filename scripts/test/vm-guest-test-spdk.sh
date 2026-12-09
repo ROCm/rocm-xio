@@ -107,7 +107,7 @@ io() { sudo "$BUILD/xio-spdk-io" --socket "$SOCK" --bdev Xio0n1 "$@"; }
 # expect_clean FILE: the run reported I/O and neither errors nor mismatches.
 expect_clean() {
   grep -q 'ops=[1-9]' "$1" || die "no I/O completed: $(cat "$1")"
-  if grep -Ev 'io_errors=0 mismatches=0' "$1" | grep -q 'ops='; then
+  if [ -n "$(grep 'ops=' "$1" | grep -Ev 'io_errors=0 mismatches=0')" ]; then
     die "I/O errors or mismatches: $(cat "$1")"
   fi
 }
@@ -195,7 +195,7 @@ if [ -z "$BDF" ]; then
     busy=0
     for ns in "$dev"/nvme/nvme*/nvme*n*; do
       [ -e "$ns" ] || continue
-      if lsblk -no MOUNTPOINTS "/dev/$(basename "$ns")" | grep -q . ||
+      if [ -n "$(lsblk -no MOUNTPOINTS "/dev/$(basename "$ns")" | tr -d '[:space:]')" ] ||
         [ -n "$(ls "$ns/holders" 2>/dev/null)" ]; then
         busy=1
       fi
@@ -310,9 +310,9 @@ expect_clean "$LOG/io.txt"
 # ---------------------------------------------------------------------
 if [ "$XIO_SPDK_TEST_GPU" = 1 ]; then
   # Needs, beyond what a stock qemu-tool fleet gives a guest: device code
-  # built for the guest's GPU (XIO_HIP_ARCH), amdgpu bound, and a QEMU and
-  # rocjitsu pair that lets the GPU's doorbell store reach the NVMe BAR
-  # (vfio-user-pci x-peer-mmio=on).
+  # built for the guest's GPU (XIO_HIP_ARCH), amdgpu bound, and a fleet in
+  # which the GPU's doorbell store reaches the NVMe BAR; see
+  # scripts/test/qemu-tool-peer-mmio.xml.
   banner "gpu engine"
   sudo env LD_LIBRARY_PATH=/opt/rocm/lib ROCXIO_ROCJITSU=1 \
     HSA_FORCE_FINE_GRAIN_PCIE=1 timeout -s KILL 300 \
