@@ -694,14 +694,10 @@ hipError_t allocHostMemory(size_t size, void** ptr, const char* label,
   if (flags & XIO_HOST_MEM_DEFAULT) {
     hipError_t err = hipHostMalloc(ptr, size, hipHostMallocDefault);
     if (err != hipSuccess) {
-      *ptr = malloc(size);
-      if (!*ptr) {
-        std::cerr << "Error: (" << label
-                  << "): hipHostMalloc(Default) and malloc "
-                     "fallback both failed"
-                  << std::endl;
-        return hipErrorMemoryAllocation;
-      }
+      std::cerr << "Error: (" << label
+                << "): hipHostMalloc failed: " << hipGetErrorString(err)
+                << std::endl;
+      return err;
     }
     memset(*ptr, 0, size);
     return hipSuccess;
@@ -738,14 +734,10 @@ hipError_t allocHostMemory(size_t size, void** ptr, const char* label,
 
   hipError_t err = hipHostMalloc(ptr, size, hipFlags);
   if (err != hipSuccess) {
-    *ptr = malloc(size);
-    if (!*ptr) {
-      std::cerr << "Error: (" << label
-                << "): hipHostMalloc and malloc "
-                   "fallback both failed"
-                << std::endl;
-      return hipErrorMemoryAllocation;
-    }
+    std::cerr << "Error: (" << label
+              << "): hipHostMalloc failed: " << hipGetErrorString(err)
+              << std::endl;
+    return err;
   }
   memset(*ptr, 0, size);
   return hipSuccess;
@@ -760,22 +752,14 @@ void freeHostMemory(void* ptr, unsigned flags) {
     return;
   }
 
-  if (flags & XIO_HOST_MEM_DEFAULT) {
-    hipError_t err = hipHostFree(ptr);
-    if (err != hipSuccess)
-      free(ptr);
-    return;
-  }
-
   if (flags & XIO_HOST_MEM_PINNED) {
     (void)hipHostUnregister(ptr);
     free(ptr);
     return;
   }
 
-  hipError_t err = hipHostFree(ptr);
-  if (err != hipSuccess)
-    free(ptr);
+  // XIO_HOST_MEM_DEFAULT | XIO_HOST_MEM_MAPPED | XIO_HOST_MEM_COHERENT
+  (void)hipHostFree(ptr);
 }
 
 __host__ hsa_status_t exportDmabuf(const void* ptr, size_t size, int* fd_out,
