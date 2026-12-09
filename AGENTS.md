@@ -278,12 +278,6 @@ cmake --build build-docs --target sphinx-html
 make -C kernel/rocm-xio
 ```
 
-**xio-tester emulation demo:**
-
-```bash
-./build/xio-tester test-ep --emulate -n 32 --threads 2 -v
-```
-
 ### Gotchas
 
 - The system CXX compiler is clang-18 (not the ROCm `amdclang++`).

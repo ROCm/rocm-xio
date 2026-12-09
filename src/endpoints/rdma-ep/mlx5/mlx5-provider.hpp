@@ -318,11 +318,12 @@ struct gda_mlx5_device_sq : public gda_mlx5_device_queue<gda_mlx5_wqe> {
   uint32_t bf_offset;
   uint16_t depth;
   uint16_t tail;
+  uint16_t head;
 
   __host__ inline gda_mlx5_device_sq(gda_mlx5_wqe* buf, __be32* dbrec,
                                      gda_mlx5_doorbell* db, uint16_t depth)
     : gda_mlx5_device_queue{buf, dbrec}, db{db}, post{0}, bf_offset{0},
-      depth{depth}, tail{0} {
+      depth{depth}, tail{0}, head{0} {
   }
 
   __host__ inline gda_mlx5_device_sq()

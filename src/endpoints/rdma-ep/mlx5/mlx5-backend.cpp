@@ -270,6 +270,7 @@ void Backend::mlx5_initialize_gpu_qp() {
     static_cast<gda_mlx5_doorbell*>(gpu_bf_ptr),
     static_cast<uint16_t>(dv_qp.sq.wqe_cnt));
   host_qp_->mlx5_sq_.tail = initial_sq_pi;
+  host_qp_->mlx5_sq_.head = initial_sq_pi;
   host_qp_->mlx5_sq_.post = initial_sq_pi;
 
   host_qp_->lkey_ = 0;
