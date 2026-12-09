@@ -133,16 +133,10 @@ System tests
   emulation mode
 - ``test-ep-emulate-multithread`` -- 4-thread, 16-iteration round
   trip; exercises per-thread queue indexing in the emulation kernel
-- ``test-ep-emulate-doorbell`` -- 4-thread doorbell-mode round trip
-  with queue depth ``iterations * threads``; exercises the shared atomic
-  sequence counter and barrier
 - ``test-ep-emulate-timing`` -- Asserts that ``startTimes`` /
   ``endTimes`` and the aggregate ``XioTimingStats`` are populated
 - ``test-ep-emulate-delay`` -- Asserts that a fixed CPU response
   delay is honoured
-- ``test-ep-cli-emulate*`` -- ``xio-tester test-ep --emulate``
-  smoke tests (labels ``test-ep`` and ``cli``); skip when ``xio-tester``
-  is absent
 
 Hardware tests
 --------------
@@ -495,8 +489,6 @@ The GitHub Actions workflows run tests as follows:
 
 - **build-check**: ``ctest -L "unit"`` -- CPU-only tests in a
   ``rocm/dev-ubuntu-24.04:7.2`` container (no GPU)
-- **test-emulate**: ``ctest -L "unit"`` plus
-  ``xio-tester test-ep --emulate`` (no GPU, emulation mode)
 
 Hardware and sweep tests are not run in CI -- they require physical
 NIC and GPU hardware.

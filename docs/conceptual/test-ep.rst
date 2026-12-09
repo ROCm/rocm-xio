@@ -27,10 +27,9 @@ hardware is absent and they can crash a host on a buggy doorbell
 write. ``test-ep`` exists to keep the GPU-side framework testable
 when none of that is available:
 
-- **CI without hardware.** ``test-ep`` runs on any HIP-capable host
-  and, in ``--emulate`` mode, on any host that can build the
-  library at all. The GitHub Actions ``test-emulate`` job uses it
-  as the smoke test for the whole endpoint dispatch path.
+- **CI without hardware.** ``test-ep`` runs on any HIP-capable host,
+  and the ``test-ep-emulate*`` CTest cases run its dispatch path on a
+  host with no GPU.
 - **Coherence and ordering baseline.** ``test-ep`` reuses the same
   ``XioComEnqueue`` / ``XioComDequeue`` 8-byte wide load/store
   helpers, the same ``__threadfence_system()`` discipline, and the
@@ -178,32 +177,12 @@ tests but run cleanly in emulate mode.
 - ``test-ep-emulate-multithread`` (added) -- 4-thread, 16-iteration
   round trip. Catches the per-thread buffer indexing path in
   ``endpoint_kernel_cpu_emulate``.
-- ``test-ep-emulate-doorbell`` (added) -- 4-thread, doorbell-mode
-  round trip with queue depth ``iterations * threads`` (no ring reuse
-  across the run). Catches the shared atomic counter and barrier logic in
-  the CPU emulation path.
 - ``test-ep-emulate-timing`` (added) -- exercises both the full
   ``startTimes`` / ``endTimes`` arrays and the ``XioTimingStats``
   aggregate mode and asserts that they were populated.
 - ``test-ep-emulate-delay`` (added) -- fixed negative ``delayNs`` to
   confirm the CPU thread honours the delay request without
   serialising completions.
-
-CLI smoke (``test-ep`` + ``cli`` labels, ``--emulate`` only)
-------------------------------------------------------------
-
-These tests shell out to ``xio-tester`` so the CLI wiring and the
-test-ep CLI option set are validated alongside the library API.
-They skip with exit 77 when ``xio-tester`` is not present, which
-keeps them harmless in tree-only checkouts.
-
-- ``test-ep-cli-emulate`` (added) -- baseline ``--emulate -n 16``.
-- ``test-ep-cli-emulate-threads`` (added) --
-  ``--emulate -n 8 --threads 4``.
-- ``test-ep-cli-emulate-doorbell`` (added) --
-  ``--emulate --doorbell 32 --threads 4 -n 8``.
-- ``test-ep-cli-emulate-less-timing`` (added) --
-  ``--emulate -n 64 --less-timing``.
 
 Future tests (blocked on the product-code gaps above)
 -----------------------------------------------------
