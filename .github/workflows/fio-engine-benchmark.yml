@@ -33,13 +33,13 @@ on:
         default: '20'
 
 permissions:
-  contents: write    # needed to commit result files
-  pages: write       # needed to deploy to GitHub Pages
-  id-token: write    # needed for OIDC Pages deployment
+  contents: read
 
 jobs:
   benchmark:
     name: Run fio engine benchmarks
+    permissions:
+      contents: write    # needed to commit result files
     runs-on: [self-hosted, gpu, nvme]   # label set on the reference runner
 
     env:
@@ -286,6 +286,10 @@ jobs:
     name: Deploy docs to GitHub Pages
     needs: benchmark
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write       # needed to deploy to GitHub Pages
+      id-token: write    # needed for OIDC Pages deployment
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

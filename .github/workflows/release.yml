@@ -37,9 +37,10 @@ jobs:
 
     - name: Set offload architectures
       if: inputs.offload_arch != ''
+      env:
+        OFFLOAD_ARCH: ${{ inputs.offload_arch }}
       run: |
-        echo "DEB_OFFLOAD_ARCH=${{ inputs.offload_arch }}" \
-          >> "$GITHUB_ENV"
+        echo "DEB_OFFLOAD_ARCH=${OFFLOAD_ARCH}" >> "$GITHUB_ENV"
 
     - name: Install build dependencies
       run: |

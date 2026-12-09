@@ -221,5 +221,9 @@ export LD_LIBRARY_PATH=/usr/local/lib:/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRA
 exec /usr/local/bin/fio "$@"\n' > /usr/local/bin/rxio-fio \
     && chmod +x /usr/local/bin/rxio-fio
 
+# Root is required to load rocm-xio.ko and open raw NVMe and GPU devices.
+# trivy:ignore:DS-0002
+USER root
+
 ENTRYPOINT ["/usr/local/bin/rxio-fio"]
 CMD ["--help"]
