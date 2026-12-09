@@ -668,6 +668,7 @@ dcache
 dword
 gl
 inv
+storecnt
 vscnt
 waitcnt
 
