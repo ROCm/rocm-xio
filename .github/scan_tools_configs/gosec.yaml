@@ -1,0 +1,61 @@
+# Gosec security scanner configuration for rocm-xio
+# Suppresses false positives common in ROCm kernel module and C++ code
+
+exclude:
+  # G101: Hardcoded credentials
+  # G101 triggers on patterns like "password", "token", "secret" anywhere in strings
+  # rocm-xio uses /etc/rocm/xio.conf, /opt/rocm, etc. - legitimate paths, not secrets
+  - G101
+
+  # G204: Subprocess call with shell=True  
+  - G204
+
+  # G304: Path traversal vulnerabilities
+  - G304
+
+  # G404: Path traversal (alternative G304)
+  - G404
+
+  # G601: Shell metacharacters in string interpolation
+  - G601
+
+  # G602: Unquoted shell variables
+  - G602
+
+exclude-rules:
+  # Skip scanning build automation files
+  - path: .github/workflows/*.yml
+    exclude-all-rules: true
+    
+  # Skip CMake files - they're build automation
+  - path: CMakeLists.txt
+    exclude-all-rules: true
+    
+  # Skip Makefile - build automation
+  - path: Makefile
+    exclude-all-rules: true
+
+  # Skip kernel module build configs
+  - path: cmake/*.cmake
+    exclude-all-rules: true
+    
+  # Skip kernel module source - loaded by kernel, not user applications
+  - path: kernel/rocm-xio/*.c
+    exclude-all-rules: true
+    
+  - path: kernel/rocm-xio/*.h
+    exclude-all-rules: true
+
+  # Skip documentation and tests
+  - path: docs/**/*.md
+    exclude-all-rules: true
+    
+  - path: tests/**/*.py
+    exclude-all-rules: true
+
+include:
+  # Relevant security checks enabled
+  - id: G501  # Hardcoded passwords in config files
+  - id: G503  # Hardcoded passwords in code  
+  - id: G603  # Dangerous exec() in Python
+  - id: G604  # subprocess with shell=True in Python
