@@ -137,7 +137,7 @@ if [ "${GDA_ERNIC}" = "1" ]; then
   LOCAL_ERNIC="${PATCHES_DIR}/rocm-ernic"
   ERNIC_INJECTED=false
   if [ -d "${LOCAL_ERNIC}" ]; then
-    cp -r "${LOCAL_ERNIC}" \
+    cp -R "${LOCAL_ERNIC}" \
       "${SRC_DIR}/providers/rocm_ernic"
     echo "  Injected rocm_ernic from" \
          "${LOCAL_ERNIC}"
@@ -148,7 +148,7 @@ if [ "${GDA_ERNIC}" = "1" ]; then
     ERNIC_PROV="${ERNIC_PROV}/providers"
     ERNIC_PROV="${ERNIC_PROV}/rocm_ernic"
     if [ -d "${ERNIC_PROV}" ]; then
-      cp -r "${ERNIC_PROV}" \
+      cp -R "${ERNIC_PROV}" \
         "${SRC_DIR}/providers/"
       echo "  Injected rocm_ernic from" \
            "${ERNIC_PROV}"

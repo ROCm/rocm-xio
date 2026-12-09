@@ -193,8 +193,10 @@ struct rxio_queue_ctx {
 
 extern "C" struct rxio_queue_ctx* rxio_ctx_alloc(void) {
   struct rxio_queue_ctx* ctx = (struct rxio_queue_ctx*)calloc(1, sizeof(*ctx));
-  if (ctx)
+  if (ctx) {
     ctx->kmod_fd = -1;
+    ctx->nvme_fd = -1;
+  }
   return ctx;
 }
 
@@ -666,7 +668,8 @@ extern "C" int rxio_post_work(struct rxio_queue_ctx* ctx, uint64_t lba,
 
 extern "C" int rxio_reap(struct rxio_queue_ctx* ctx) {
   uint32_t idx = ctx->cons_idx;
-  if (idx >= ctx->prod_idx)
+  /* Equality, not >=: both indices wrap at 2^32 in a long-lived server. */
+  if (idx == ctx->prod_idx)
     return 0; /* nothing outstanding */
 
   uint32_t pos = idx % ctx->ring_depth;

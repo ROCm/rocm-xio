@@ -601,6 +601,105 @@ endif()
 endif() # BUILD_CLIENTS
 
 #-----------------------------------------------------------------------------
+# SPDK mode: xio-spdk-tgt owns the NVMe in user space, serves it through
+# ublk, and hands out queue pairs to xio-spdk-io clients (optional).
+#-----------------------------------------------------------------------------
+option(XIO_BUILD_SPDK
+  "Build xio-spdk-tgt and xio-spdk-io (requires an SPDK build with ublk)"
+  OFF)
+
+if(XIO_BUILD_SPDK)
+  enable_language(C)
+  find_package(PkgConfig REQUIRED)
+  # Point PKG_CONFIG_PATH at <spdk>/build/lib/pkgconfig.
+  pkg_check_modules(XIO_SPDK REQUIRED
+    spdk_event
+    spdk_event_bdev
+    spdk_event_ublk
+    spdk_bdev_nvme
+    spdk_bdev_malloc
+    spdk_env_dpdk
+  )
+  pkg_check_modules(XIO_SPDK_SYS REQUIRED spdk_syslibs)
+
+  set(XIO_SPDK_DIR ${PROJECT_SOURCE_DIR}/src/spdk)
+
+  add_executable(xio-spdk-tgt ${XIO_SPDK_DIR}/xio-spdk-tgt.c)
+  set_target_properties(xio-spdk-tgt PROPERTIES
+    LINKER_LANGUAGE C
+    # DPDK may be linked as shared objects from the SPDK build tree.
+    BUILD_RPATH "${XIO_SPDK_LIBRARY_DIRS}"
+    INSTALL_RPATH "${XIO_SPDK_LIBRARY_DIRS}"
+  )
+  target_compile_options(xio-spdk-tgt PRIVATE
+    ${XIO_SPDK_CFLAGS}
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -Wno-missing-field-initializers
+  )
+  # SPDK modules and RPCs register through constructors, so every
+  # archive member has to be kept.
+  target_link_libraries(xio-spdk-tgt PRIVATE
+    -Wl,--whole-archive
+    -Wl,--no-as-needed
+    ${XIO_SPDK_LDFLAGS}
+    -Wl,--no-whole-archive
+    ${XIO_SPDK_SYS_STATIC_LDFLAGS}
+  )
+
+  set(XIO_SPDK_IO_SOURCES
+    ${XIO_SPDK_DIR}/xio-spdk-io.cpp
+    ${XIO_SPDK_DIR}/xio-spdk-client.cpp
+    ${XIO_SPDK_DIR}/xio-spdk-engine-cpu.cpp
+  )
+  add_executable(xio-spdk-io
+    ${XIO_SPDK_IO_SOURCES}
+    ${XIO_SPDK_DIR}/xio-spdk-engine-gpu.hip
+  )
+  # hip::device adds HIP-only flags, so every source must use hipcc.
+  set_source_files_properties(${XIO_SPDK_IO_SOURCES}
+    PROPERTIES LANGUAGE HIP
+  )
+  set_target_properties(xio-spdk-io PROPERTIES LINKER_LANGUAGE HIP)
+  target_compile_options(xio-spdk-io PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    $<$<COMPILE_LANGUAGE:HIP>:-fgpu-rdc>
+  )
+  target_include_directories(xio-spdk-io PRIVATE
+    ${XIO_SPDK_DIR}
+    ${INCLUDE_DIR}
+    ${COMMON_DIR}
+    ${ENDPOINTS_COMMON_DIR}
+  )
+  foreach(ep ${VALID_ENDPOINTS})
+    target_include_directories(xio-spdk-io PRIVATE
+      ${ENDPOINTS_DIR}/${ep})
+  endforeach()
+  target_link_libraries(xio-spdk-io PRIVATE
+    rocm-xio
+    hip::host
+    hip::device
+    hsa-runtime64::hsa-runtime64
+  )
+  if(NOT BUILD_SHARED_LIBS)
+    target_link_options(xio-spdk-io PRIVATE -fgpu-rdc)
+  endif()
+
+  install(TARGETS xio-spdk-tgt xio-spdk-io
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    COMPONENT rocm-xio-spdk
+  )
+  install(PROGRAMS
+    ${CMAKE_SOURCE_DIR}/scripts/xio-spdk-rpc
+    DESTINATION ${CMAKE_INSTALL_BINDIR}
+    COMPONENT rocm-xio-spdk
+  )
+endif() # XIO_BUILD_SPDK
+
+#-----------------------------------------------------------------------------
 # Install configuration
 #-----------------------------------------------------------------------------
 

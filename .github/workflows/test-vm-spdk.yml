@@ -1,0 +1,79 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# Boots a qemu-tool guest with an emulated NVMe drive and runs rocm-xio's
+# SPDK mode in it: xio-spdk-tgt owning the drive, a ublk disk for classic
+# access, and xio-spdk-io clients driving their own NVMe queues and
+# doorbells from user space. scripts/test/vm-guest-test-spdk.sh is the
+# whole test and runs the same way in any qemu-tool guest.
+#
+# The gpu engine is not run here. It needs two things a hosted run does
+# not have yet: device code that links for the guest's gfx1250 GPU, and
+# published images of a QEMU with vfio-user-pci x-peer-mmio and a rocjitsu
+# that sends register stores to it. With those, layer
+# scripts/test/qemu-tool-peer-mmio.xml on the fleet and set
+# XIO_SPDK_TEST_GPU=1 for the script.
+
+name: test-vm-spdk
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+      - 'feat/**'
+    paths:
+      - 'src/spdk/**'
+      - 'src/endpoints/nvme-ep/**'
+      - 'src/common/**'
+      - 'src/include/**'
+      - 'scripts/xio-spdk-rpc'
+      - 'scripts/test/vm-guest-test-spdk.sh'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - '.github/workflows/test-vm-spdk.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-vm-spdk:
+    name: SPDK mode in a qemu-tool guest
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Boot the guest, build and test
+        uses: sbates130272/qemu-tool-action@4c7e1526645350846c299197082643eba4cde2a7 # v2.4.0
+        with:
+          # A release, so the fleet's container and guest images are pinned
+          # with it. The xio fleet is one guest with two GPUs, two RDMA
+          # NICs, an emulated NVMe drive and an SPDK NVMe controller.
+          qemu-tool-version: 3.1.0
+          flavor: xio
+          vcpus: 4
+          # The HIP link of rocm-xio needs more than the 4 GiB a small
+          # runner would otherwise give the guest.
+          vmem: 8192
+          # The cpu engine runs no device code, so skip the GPU bring-up.
+          gpu: 'false'
+          copy: .
+          run: |
+            timeout 70m ./scripts/test/vm-guest-test-spdk.sh
+          fetch: |
+            xio-spdk-test/logs:spdk-logs
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-vm-spdk-logs
+          path: spdk-logs
+          if-no-files-found: ignore

@@ -28,6 +28,7 @@ IO operations to hardware devices without CPU intervention.
     * :doc:`Run tests <how-to/testing>`
     * :doc:`Run VM-isolated tests <how-to/vm-testing>`
     * :doc:`Use the fio engine <how-to/fio-engine>`
+    * :doc:`Share an NVMe drive through SPDK and ublk <how-to/ublk>`
 
   .. grid-item-card:: Conceptual
 

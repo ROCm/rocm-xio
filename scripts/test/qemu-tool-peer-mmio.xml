@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+
+  SPDX-License-Identifier: MIT
+
+  qemu-tool fleet overlay for GPU-initiated I/O from the emulated GPU.
+
+  A GPU kernel rings an NVMe doorbell by storing to the drive's BAR0. In
+  a qemu-tool guest the GPU is a vfio-user server, which by default can
+  only reach guest RAM. This overlay has QEMU announce the other PCI
+  devices' BARs to each vfio-user server, so that store arrives at the
+  drive, and removes the pci-mmio-bridge it replaces.
+
+  It needs, in the same fleet, a <qemu-ref> whose vfio-user-pci has
+  x-peer-mmio and a <rocjitsu-ref> that sends a register store to a BAR
+  announced without a file descriptor. qemu-tool 3.0.0 or newer.
+
+    qemu-tool gen-compose (xml xio.xml, xml the image refs, xml THIS file)
+-->
+<fleet xmlns="http://qemu-tool/fleet/1.0">
+  <!-- x-peer-mmio: announce the other devices' BARs to each server.
+       x-no-posted-writes: QEMU waits for the server's reply to a region
+       write instead of posting it.
+       nvme.dbcs=off: keep the emulated drive on BAR0 doorbells. With
+       shadow doorbells a store to BAR0 is ignored, and the bridge, which
+       used to turn them off, is gone. -->
+  <vm-qemu-args>-global vfio-user-pci.x-peer-mmio=on -global vfio-user-pci.x-no-posted-writes=on -global nvme.dbcs=off -global nvme.ioeventfd=off</vm-qemu-args>
+  <vm-pci-mmio-bridge>false</vm-pci-mmio-bridge>
+</fleet>
