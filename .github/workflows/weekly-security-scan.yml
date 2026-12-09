@@ -1,14 +1,18 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Weekly security scan: runs on a fixed cadence and pushes SARIF findings
-# to the repository's code-scanning Security tab. Complements
-# `pr-security-scan.yml`, which scans only what changed in a PR and
-# uploads reviewer-readable artifacts for in-review browsing.
+# Weekly security scan: runs on a fixed cadence and on every push to main,
+# and pushes SARIF findings to the repository's code-scanning Security tab.
+# The push trigger keeps the default-branch baseline current, which CodeQL
+# uses to diff PR results. Complements `pr-security-scan.yml`, which scans
+# only what changed in a PR and uploads reviewer-readable artifacts for
+# in-review browsing.
 
 name: Security scan (Weekly)
 
 on:
+  push:
+    branches: [main]
   # Run every Saturday at 10:00 UTC.
   schedule:
     - cron: "0 10 * * 6"
@@ -16,6 +20,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   security:
