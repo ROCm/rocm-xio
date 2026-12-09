@@ -5,7 +5,7 @@
 #
 # Multi-stage image that builds:
 #   1. librocm-xio.so  from source (rocm-xio stage)
-#   2. fio from upstream HEAD with the rocm-xio engine patch (fio stage)
+#   2. fio (pinned release, FIO_REF) with the rocm-xio engine patch (fio stage)
 #   3. A slim runtime image with both (final stage)
 #
 # Build from the repo root:
@@ -101,9 +101,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=rocm-xio-build /usr/local/include /usr/local/include
 COPY --from=rocm-xio-build /usr/local/lib     /usr/local/lib
 
-# Clone fio at upstream HEAD.
+# Clone fio at a release the engine patch applies to. Bump FIO_REF together
+# with docker/rocm-xio-engine/0001-rocm-xio-engine.patch.
+ARG FIO_REF=fio-3.43
 WORKDIR /src
-RUN git clone --depth 1 https://github.com/axboe/fio.git fio
+RUN git clone --depth 1 --branch "${FIO_REF}" https://github.com/axboe/fio.git fio
 
 # Copy the rocm-xio engine files into the fio engines directory.
 COPY docker/rocm-xio-engine/rocm-xio.c        /src/fio/engines/rocm-xio.c

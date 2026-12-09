@@ -71,7 +71,7 @@ jobs:
 
       - name: Get fio source
         run: |
-          git clone --depth 1 https://github.com/axboe/fio.git /tmp/fio
+          git clone --depth 1 --branch fio-3.43 https://github.com/axboe/fio.git /tmp/fio
 
       - name: Apply fio optgroup patch
         run: |
