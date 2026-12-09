@@ -211,6 +211,25 @@ The ublk device, any number of ``cpu`` clients, and ``gpu`` clients can
 run at the same time; each client gets its own NVMe queue ID.  Keep
 writers on disjoint ranges, because nothing coordinates them.
 
+Test in a virtual machine
+=========================
+
+``scripts/test/vm-guest-test-spdk.sh`` builds SPDK and the two programs
+inside a `qemu-tool <https://github.com/sbates130272/qemu-minimal>`_
+guest, moves one emulated NVMe drive to ``vfio-pci``, and checks the
+target, the ublk disk, the ``cpu`` engine, data written on one path and
+read on the other, concurrent use, and reclaim after a client is killed.
+The ``test-vm-spdk`` workflow runs it on pull requests.  Run it from the
+root of a checkout in the guest:
+
+.. code-block:: bash
+
+   ./scripts/test/vm-guest-test-spdk.sh
+
+Set ``XIO_SPDK_DIR`` to reuse an SPDK tree that is already built, and
+``XIO_SPDK_TEST_GPU=1`` to add the ``gpu`` engine on a fleet whose QEMU
+and GPU server let a GPU kernel's doorbell write reach the NVMe drive.
+
 Limitations
 ===========
 
