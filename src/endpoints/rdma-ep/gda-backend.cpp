@@ -400,7 +400,7 @@ void Backend::setup_qp_loopback() {
 
   modify_qp_reset_to_init();
   modify_qp_init_to_rtr(loopback);
-  modify_qp_rtr_to_rts();
+  modify_qp_rtr_to_rts(loopback.psn);
 
   fprintf(stderr, "rdma_ep: QP connected in loopback mode (QPN=%u)\n",
           qp_->qp_num);
@@ -461,12 +461,12 @@ void Backend::modify_qp_init_to_rtr(const DestInfo& remote) {
   XIO_CHECK_ZERO(err, "modify_qp (INIT->RTR)");
 }
 
-void Backend::modify_qp_rtr_to_rts() {
+void Backend::modify_qp_rtr_to_rts(int sq_psn) {
   struct ibv_qp_attr attr;
   memset(&attr, 0, sizeof(attr));
 
   attr.qp_state = IBV_QPS_RTS;
-  attr.sq_psn = 0;
+  attr.sq_psn = sq_psn;
   attr.timeout = 14;
   attr.retry_cnt = 7;
   attr.rnr_retry = 7;
@@ -637,7 +637,7 @@ int Backend::connect_to_peer(const DestInfo& remote) {
 
   modify_qp_reset_to_init();
   modify_qp_init_to_rtr(remote);
-  modify_qp_rtr_to_rts();
+  modify_qp_rtr_to_rts(remote.psn);
 
   fprintf(stderr,
           "rdma_ep: Connected to peer (QPN=%u, GID=%02x%02x:...:%02x%02x)\n",
