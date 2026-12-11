@@ -1,0 +1,1904 @@
+#!/usr/bin/env python3
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+"""Build and run the rocm-xio micro tests.
+
+The micro tests are small HIP binaries (tests/micro/cases), each a matrix
+of cases, compiled once for the emulated gfx1250 and run in two tiers:
+
+  local  no VM. Each binary runs under rocjitsu's local mode in a
+         container, on two emulated GPUs, with rocjitsu's race detector,
+         instruction-mix and dispatch logging on. A fraction of a second
+         per binary.
+  vm     a micro VM: a kernel and an initramfs booted directly by QEMU,
+         with two emulated GPUs and the vfu-doorbell ringee and ringer
+         attached over vfio-user, and one of QEMU's NVMe controllers. No
+         network, no login. The guest runs every binary, prints TAP on a
+         serial port of its own and powers off.
+
+Steps, each a subcommand, in the order `all` runs them:
+
+  base    the kernel, its GPU modules and BusyBox, from a guest image
+  build   the test binaries and the libraries they load, in the toolchain
+  image   the initramfs: base + libraries + firmware + tests
+  run     one or both tiers; writes results and a JUnit file
+  report  coverage and the summary, from the last run
+
+and one that `all` does not run:
+
+  clean   remove the containers a run that was killed left behind
+
+Everything runs in containers, so the host needs Docker, Python 3 and,
+for the vm tier, /dev/kvm. The toolchain image needs a ROCm with hipcc
+and nothing else. See tests/micro/README.md.
+"""
+
+import argparse
+import concurrent.futures
+import fnmatch
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+
+# The images a run uses. Dated tags, never :latest; move them together.
+IMAGES = {
+    "rocjitsu": "docker.io/sbates130272/"
+                "batesste-ci-images-ubuntu-rocm-rocjitsu"
+                ":20261209.gf1eefd7-rocjitsu.c1beef0",
+    "qemu": "docker.io/sbates130272/"
+            "batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio"
+            ":20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c",
+    "doorbell": "docker.io/sbates130272/batesste-ci-images-ubuntu-vfu-doorbell"
+                ":20261209.gf1eefd7-xio.edb4ab6-vfu.9d0916c",
+}
+ROCJITSU_CONFIG = "/usr/local/share/rocjitsu/configs/gfx1250_mi455x.json"
+PC_COVERAGE_PLUGIN = "/usr/local/lib/librocjitsu_plugin_pc-coverage.so"
+QEMU_BIN = "/opt/qemu/bin/qemu-system-x86_64"
+
+# What amdgpu needs to bind the emulated device; see qemu-tool's
+# amdgpu-probe for why each value is what it is.
+AMDGPU_PARAMS = ("emu_mode=1 fw_load_type=0 discovery=2 ip_block_mask=0x7f "
+                 "vm_update_mode=3 gpu_recovery=0 vramlimit=1024")
+
+# Every micro VM has the same devices, so any binary runs in any of them.
+GPUS = 2
+VM_REQUIRE = "gpu,gpu2,ringee,ringer,kfd,nvme"
+LOCAL_REQUIRE = "gpu,gpu2"
+NVME_MIB = 64
+
+# A device server's log lines when a store it sent to another device's BAR
+# crossed a guest access on QEMU's single vfio-user socket: libvfio-user
+# took the guest's command for the reply to its own. Not a test failure:
+# the shard is run again, within a budget.
+RACE_SIGNATURE = re.compile(rb"Protocol error|not a command req")
+
+# What rocjitsu's race plugin writes for a finding (race_detector/plugin.cpp
+# at the pinned commit): a "RACE kernel=..." record for a register hazard,
+# "Race on LDS byte ..." for one in local data share.
+RACE_FINDING = re.compile(r"^(RACE |Race on )")
+
+# Every container carries these two labels, so that a run that was killed
+# can be cleaned up after: the process that started it, and whose it is.
+MY_LABEL = f"xio-micro={os.getpid()}"
+USER_LABEL = f"xio-micro.user={os.getuid()}"
+LABELS = ["--label", MY_LABEL, "--label", USER_LABEL]
+
+# Set once the run is being stopped; nothing starts a container after it.
+STOP = threading.Event()
+
+
+class Stopped(Exception):
+    """A signal asked the run to stop."""
+
+
+class Infra(Exception):
+    """A shard could not run, for a reason that is not the tests'."""
+
+
+def say(msg):
+    print(f"xio-micro: {msg}", flush=True)
+
+
+def die(msg):
+    sys.exit(f"xio-micro: error: {msg}")
+
+
+def run(cmd, **kw):
+    kw.setdefault("check", True)
+    return subprocess.run([str(c) for c in cmd], **kw)
+
+
+def ids():
+    return f"{os.getuid()}:{os.getgid()}"
+
+
+def docker(*args, **kw):
+    return run(["docker", *args], **kw)
+
+
+def docker_run(image, script, mounts=(), user=None, env=(), extra=(), **kw):
+    """Run a bash script in a container of image and return the process."""
+    cmd = ["run", "--rm", *LABELS, "--network", "none", "-u", user or ids(),
+           "-e", "HOME=/tmp"]
+    for e in env:
+        cmd += ["-e", e]
+    for src, dst, mode in mounts:
+        cmd += ["-v", f"{src}:{dst}:{mode}"]
+    cmd += [*extra, "--entrypoint", "bash", image, "-euc", script]
+    return docker(*cmd, **kw)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_atomic(path, text):
+    """Write a file so that no reader ever sees part of it."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def tail(path, lines=15):
+    """The last lines of a text file; empty when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            text = f.read().decode(errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def kill_my_containers():
+    """Kill every container this process started and that still runs."""
+    found = subprocess.run(
+        ["docker", "ps", "-q", "--filter", f"label={MY_LABEL}"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if found.stdout.split():
+        subprocess.run(["docker", "kill", *found.stdout.split()],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def on_signal(signum, _frame):
+    if STOP.is_set():
+        return
+    STOP.set()
+    raise Stopped(signum)
+
+
+# --------------------------------------------------------------------------
+# cpio (newc), written here so the host needs no cpio and every file in the
+# archive is root's whatever the caller's uid is.
+# --------------------------------------------------------------------------
+
+def _cpio_entry(out, name, mode, data=b"", ino=0):
+    name_b = name.encode() + b"\0"
+    head = "070701" + "".join(f"{v:08X}" for v in (
+        ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name_b), 0))
+    out.write(head.encode() + name_b)
+    out.write(b"\0" * (-(110 + len(name_b)) % 4))
+    out.write(data)
+    out.write(b"\0" * (-len(data) % 4))
+
+
+def write_cpio(out, root=None, files=None):
+    """Write a newc archive of the tree at root and/or of {path: bytes}."""
+    ino = 1
+    seen_dirs = set()
+
+    def add_dirs(rel):
+        parts = Path(rel).parts[:-1]
+        for i in range(1, len(parts) + 1):
+            d = "/".join(parts[:i])
+            if d not in seen_dirs:
+                seen_dirs.add(d)
+                _cpio_entry(out, d, 0o040755)
+
+    if root is not None:
+        root = Path(root)
+        for path in sorted(root.rglob("*")):
+            rel = path.relative_to(root).as_posix()
+            ino += 1
+            if path.is_symlink():
+                add_dirs(rel)
+                _cpio_entry(out, rel, 0o120777,
+                            os.readlink(path).encode(), ino)
+            elif path.is_dir():
+                if rel not in seen_dirs:
+                    seen_dirs.add(rel)
+                    _cpio_entry(out, rel, 0o040755, ino=ino)
+            elif path.is_file():
+                add_dirs(rel)
+                mode = 0o100755 if os.access(path, os.X_OK) else 0o100644
+                _cpio_entry(out, rel, mode, path.read_bytes(), ino)
+    for rel, (mode, data) in (files or {}).items():
+        ino += 1
+        add_dirs(rel)
+        _cpio_entry(out, rel, mode, data, ino)
+    _cpio_entry(out, "TRAILER!!!", 0)
+
+
+def compress_cpio(dst, **kw):
+    """One compressed cpio segment. The kernel takes a concatenation of
+    them as its initramfs, each compressed on its own."""
+    if shutil.which("zstd"):
+        proc = subprocess.Popen(["zstd", "-q", "-3", "-T0", "-o", str(dst),
+                                 "-f"], stdin=subprocess.PIPE)
+        write_cpio(proc.stdin, **kw)
+        proc.stdin.close()
+        if proc.wait() != 0:
+            die(f"zstd failed writing {dst}")
+    else:
+        with gzip.open(dst, "wb", compresslevel=6) as out:
+            write_cpio(out, **kw)
+
+
+# --------------------------------------------------------------------------
+# The GPU kernels a binary defines: the names of the kernel descriptors in
+# the device code object clang embeds in the .hip_fatbin section.
+# --------------------------------------------------------------------------
+
+def _elf_sections(data):
+    if data[:4] != b"\x7fELF" or data[4] != 2:
+        return {}
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    secs = []
+    for i in range(shnum):
+        name, typ, _, _, off, size, link, _, _, entsize = struct.unpack_from(
+            "<IIQQQQIIQQ", data, shoff + i * shentsize)
+        secs.append((name, typ, off, size, link, entsize))
+    strtab = secs[shstrndx]
+    out = {}
+    for name, typ, off, size, link, entsize in secs:
+        end = data.index(b"\0", strtab[2] + name)
+        out[data[strtab[2] + name:end].decode()] = (typ, off, size, link,
+                                                    entsize, secs)
+    return out
+
+
+def defined_kernels(binary):
+    """Mangled names of the GPU kernels in a HIP executable."""
+    data = Path(binary).read_bytes()
+    fat = _elf_sections(data).get(".hip_fatbin")
+    if not fat:
+        return []
+    blob = data[fat[1]:fat[1] + fat[2]]
+    magic = b"__CLANG_OFFLOAD_BUNDLE__"
+    if not blob.startswith(magic):
+        return []
+    count, = struct.unpack_from("<Q", blob, len(magic))
+    pos = len(magic) + 8
+    kernels = set()
+    for _ in range(count):
+        off, size, tlen = struct.unpack_from("<QQQ", blob, pos)
+        triple = blob[pos + 24:pos + 24 + tlen].decode()
+        pos += 24 + tlen
+        if "amdgcn" not in triple:
+            continue
+        obj = blob[off:off + size]
+        secs = _elf_sections(obj)
+        symtab = secs.get(".symtab") or secs.get(".dynsym")
+        if not symtab:
+            continue
+        _, s_off, s_size, link, entsize, all_secs = symtab
+        str_off = all_secs[link][2]
+        for i in range(s_size // entsize):
+            name, = struct.unpack_from("<I", obj, s_off + i * entsize)
+            end = obj.index(b"\0", str_off + name)
+            sym = obj[str_off + name:end].decode()
+            if sym.endswith(".kd"):
+                kernels.add(sym[:-3])
+    return sorted(kernels)
+
+
+# --------------------------------------------------------------------------
+# Known issues and TAP
+# --------------------------------------------------------------------------
+
+def load_known_issues(path, tier):
+    """[(kind, glob, reason)] of the lines that apply to tier."""
+    out = []
+    if not path:
+        return out
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 3)
+        if len(parts) < 3 or parts[0] not in ("local", "vm", "any") \
+                or parts[1] not in ("hang", "fail"):
+            die(f"{path}: cannot read line: {line}")
+        if parts[0] in (tier, "any"):
+            out.append((parts[1], parts[2],
+                        parts[3] if len(parts) > 3 else ""))
+    return out
+
+
+def exclude_file(known):
+    return "".join(f"{glob}\t{reason}\n" for kind, glob, reason in known
+                   if kind == "hang")
+
+
+def tap_lines(path):
+    """[(byte offset, line)] of a TAP file; empty when it is not there."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return []
+    out, at = [], 0
+    for raw in data.split(b"\n"):
+        out.append((at, raw.decode(errors="replace").rstrip("\r")))
+        at += len(raw) + 1
+    return out
+
+
+TAP_LINE = re.compile(r"^(ok|not ok) (\d+) - (\S+)(?: # (.*))?$")
+
+# The statuses that are a test's failure, and the ones that fail a run: a
+# known issue that passes is not a bad test, but the run says so until its
+# line is removed.
+BAD = ("fail", "hang", "crash", "missing")
+FAILING = BAD + ("xpass",)
+STATUSES = ("pass", "fail", "hang", "crash", "missing", "skip", "known",
+            "xfail", "xpass")
+
+
+def synthetic(name, status, detail):
+    """A case the runner adds: something no TAP line stands for."""
+    return {"index": 0, "name": name, "status": status, "detail": detail,
+            "ms": None, "at": None}
+
+
+def parse_tap(lines, known):
+    """One binary's output, as tap_lines gives it.
+
+    Returns {"cases": [{index, name, status, detail, ms, at}], "plan": the
+    planned count or None, "bail": the Bail out! lines}. at is the offset
+    of the case's line. status is pass, fail, skip, known (a known issue,
+    not run), xfail (a known issue that failed as expected), xpass (one
+    that passed), hang, crash or missing (the plan promised a case that
+    never reported).
+    """
+    plan = None
+    cases = {}
+    last = None
+    bail = []
+    for at, line in lines:
+        m = re.match(r"^1\.\.(\d+)$", line)
+        if m:
+            plan = int(m.group(1))
+            continue
+        if line.startswith("Bail out!"):
+            bail.append(line[9:].strip())
+            continue
+        m = TAP_LINE.match(line)
+        if m:
+            ok, index, name, note = m.group(1) == "ok", int(m.group(2)), \
+                m.group(3), m.group(4) or ""
+            ms = None
+            t = re.search(r"time=([\d.]+)ms", note)
+            if t:
+                ms = float(t.group(1))
+            status, detail = "pass", ""
+            # "not ok" first: a failure stays one whatever follows the #.
+            if not ok:
+                status = "fail"
+                if "TIMEOUT" in note:
+                    status = "hang"
+                elif "CRASH" in note:
+                    status, detail = "crash", note + "\n"
+            elif note.startswith("SKIP"):
+                reason = note[4:].strip()
+                status = "known" if reason.startswith("excluded:") else "skip"
+                detail = reason
+            last = {"index": index, "name": name, "status": status,
+                    "detail": detail, "ms": ms, "at": at}
+            # A binary that is run again after a hang may report a case
+            # twice. The first bad report stands: a later "ok" is of
+            # another execution.
+            old = cases.get(index)
+            if old is not None and old["status"] in BAD:
+                last = None
+            else:
+                cases[index] = last
+            continue
+        if line.startswith("#   ") and last is not None:
+            last["detail"] += line[4:] + "\n"
+    out = []
+    count = max([plan or 0] + list(cases))
+    for i in range(1, count + 1):
+        c = cases.get(i) or {"index": i, "name": f"case-{i}",
+                             "status": "missing", "ms": None, "at": None,
+                             "detail": "no result: the binary died or was "
+                                       "killed before this case reported"}
+        for kind, glob, reason in known:
+            if kind == "fail" and fnmatch.fnmatch(c["name"], glob):
+                # Only a failed check is the failure the line expects; a
+                # hang or a crash under it is news.
+                if c["status"] == "fail":
+                    c["status"], c["detail"] = "xfail", reason
+                elif c["status"] == "pass":
+                    c["status"] = "xpass"
+                    c["detail"] = ("passed, though the known-issues file "
+                                   f"expects a failure ({reason}): remove "
+                                   "the line")
+        out.append(c)
+    if plan is None and not cases:
+        out.append(synthetic("startup", "missing",
+                             "the binary printed no TAP"))
+    return {"cases": out, "plan": plan, "bail": bail}
+
+
+EXIT_MEANING = {2: "the arguments or the state file were unusable",
+                124: "it hung, and could not be resumed after that",
+                125: "it crashed, and could not be resumed after that",
+                127: "the binary is not in the image",
+                137: "killed: the binary ran longer than --timeout"}
+
+
+def judge_exit(tap, rc, why_none, filtered):
+    """The cases the runner adds to a binary's own: one for an exit status
+    its TAP does not account for, one for a plan that is missing or empty.
+
+    rc is the exit status, or None when the binary never reported one, for
+    the reason why_none gives.
+    """
+    cases = tap["cases"]
+    failed = any(c["status"] in ("fail", "hang", "crash", "xfail")
+                 for c in cases)
+    notes = "".join(f"Bail out! {b}\n" for b in tap["bail"])
+    if rc is None:
+        cases.append(synthetic("exit", "missing", why_none + "\n" + notes))
+    elif rc not in (0, 1):
+        cases.append(synthetic(
+            "exit", "fail", f"exit status {rc}"
+            + (f": {EXIT_MEANING[rc]}" if rc in EXIT_MEANING else "")
+            + "\n" + notes))
+    elif rc == 1 and not failed:
+        cases.append(synthetic(
+            "exit", "fail", "exit status 1, but no case failed\n" + notes))
+    if tap["plan"] == 0 and not filtered:
+        cases.append(synthetic("plan", "fail",
+                               "the binary registered no cases"))
+    elif tap["plan"] is None and any(c["index"] for c in cases):
+        # Without the count, cases that never reported cannot be missed.
+        cases.append(synthetic("plan", "fail",
+                               "the binary's TAP has no plan line"))
+    return cases
+
+
+# --------------------------------------------------------------------------
+# Steps
+# --------------------------------------------------------------------------
+
+BASE_SCRIPT = r"""
+set -o pipefail
+if [ -z "$KERNEL" ]; then
+  set -- /lib/modules/*
+  if [ $# != 1 ]; then
+    echo "the image has $# kernels ($(ls /lib/modules | tr '\n' ' ')):" \
+      "name one with --kernel" >&2
+    exit 1
+  fi
+  KERNEL=$(basename "$1")
+fi
+K=$KERNEL
+out=/out
+mkdir -p $out/modules
+cp /boot/vmlinuz-$K $out/vmlinuz
+cp "$(command -v busybox)" $out/busybox
+: > $out/modules/load-order
+for m in $MODULES; do
+  modprobe -S $K --show-depends $m | while read -r _ path _; do
+    name=$(basename $path); name=${name%.zst}; name=${name%.xz}
+    if grep -qx "$name" $out/modules/load-order; then continue; fi
+    case $path in
+      *.zst) zstd -q -d -f $path -o $out/modules/$name ;;
+      *.xz) xz -dc $path > $out/modules/$name ;;
+      *) cp $path $out/modules/$name ;;
+    esac
+    strip --strip-debug $out/modules/$name
+    echo $name >> $out/modules/load-order
+  done
+done
+echo $K > $out/kernel-release
+# The one kernel header the NVMe cases take their command
+# definitions from. It belongs with the kernel it came from, so a
+# toolchain image that carries no kernel source loses no case.
+nvme_h=/usr/src/linux-headers-$K/include/linux/nvme.h
+if [ -f "$nvme_h" ]; then cp "$nvme_h" $out/nvme.h; fi
+chown -R $OWNER $out
+"""
+
+
+def step_base(a):
+    """The kernel, the GPU modules and BusyBox, out of a guest image."""
+    out = a.work / "base"
+    stamp = out / "base.json"
+    # What the base is made from. Without --guest-image the base that is
+    # there is taken as it is: it may have come out of a cache, with the
+    # image it was made from long gone.
+    want = {"modules_arg": a.modules, "kernel_arg": a.kernel or ""}
+    if a.guest_image:
+        want["guest_image"] = a.guest_image
+    if stamp.exists() and not a.force:
+        try:
+            have = json.loads(stamp.read_text())
+        except ValueError:
+            have = {}
+        changed = [k for k, v in want.items() if have.get(k) != v]
+        if not changed:
+            say(f"base: {out} is there (--force rebuilds it)")
+            return
+        if not a.guest_image:
+            die(f"{out} was made with another value of "
+                f"{', '.join(changed)}: give --guest-image to rebuild it")
+        say(f"base: {', '.join(changed)} changed since {out} was made")
+    if not a.guest_image:
+        die("base needs --guest-image: a Docker image of a guest's root "
+            "file system (see tests/micro/import-guest-image.sh)")
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    say(f"base: kernel and modules from {a.guest_image}")
+    # Root in the container: the kernel image is readable by root only.
+    docker_run(a.guest_image, BASE_SCRIPT, mounts=[(out, "/out", "rw")],
+               user="0:0", env=[f"OWNER={ids()}", f"MODULES={a.modules}",
+                                f"KERNEL={a.kernel or ''}"])
+    release = (out / "kernel-release").read_text().strip()
+    modules = (out / "modules/load-order").read_text().split()
+    stamp.write_text(json.dumps(dict(
+        want, kernel=release, guest_image=a.guest_image, modules=modules),
+        indent=1) + "\n")
+    say(f"base: kernel {release}, {len(modules)} modules")
+
+
+BUILD_SCRIPT = r"""
+export PATH=$ROCM/bin:$PATH
+rm -rf /build/bin /build/rootfs /build/generated /build/shim
+mkdir -p /build/bin /build/rootfs/lib64 /build/generated /build/log /build/shim
+# xio.h includes two headers the main build generates from the endpoint
+# list; generate them here.
+/src/scripts/build/generate-endpoint-files.sh /src/src/endpoints \
+  /build/generated/xio-endpoint-registry-gen.h \
+  /build/generated/xio-endpoint-includes-gen.h > /build/log/generate.log
+flags="--offload-arch=$ARCH -O2 -std=c++17 -Wall -Wextra -Wno-unused-parameter"
+# nvme-ep.h needs a header the main build extracts from the kernel's
+# nvme.h, which it downloads. Here it comes from the guest base, which
+# carries the header of the kernel the micro VM boots, or from the
+# toolchain image's own kernel headers; the NVMe cases fall back to
+# their own structures when neither has it.
+nvme_h=/base/nvme.h
+if [ ! -f "$nvme_h" ]; then
+  nvme_h=$(ls /usr/src/linux-headers-*/include/linux/nvme.h 2>/dev/null |
+    head -n 1)
+fi
+if [ -n "$nvme_h" ] && /src/scripts/build/extract-nvme-defines.sh "$nvme_h" \
+     /build/generated/nvme-ep-generated.h > /build/log/nvme-gen.log 2>&1; then
+  flags="$flags -DXMT_HAVE_NVME_EP -I/src/src/endpoints/nvme-ep"
+else
+  rm -f /build/generated/nvme-ep-generated.h
+fi
+flags="$flags -I/src/tests/micro/include -I/build/generated"
+flags="$flags -I/src/src/include -I/src/src/common"
+if [ "$COVERAGE" = ON ]; then
+  # Host code only: device code has no profile runtime to link against.
+  flags="$flags -Xarch_host -fprofile-instr-generate"
+  flags="$flags -Xarch_host -fcoverage-mapping"
+  # Device code gets a line table instead, which changes no instruction:
+  # rocjitsu's pc-coverage plugin records the program counters that ran
+  # and gpu-line-cov.py looks them up in it.
+  flags="$flags -Xarch_device -gline-tables-only"
+fi
+pids=""
+for src in /src/tests/micro/cases/xmt-*.hip; do
+  name=$(basename $src .hip)
+  hipcc $flags -o /build/bin/$name $src -lpthread > /build/log/$name.log 2>&1 &
+  pids="$pids $!:$name"
+done
+# The shim the device servers of a micro VM are started under.
+$ROCM/llvm/bin/clang -O2 -Wall -Wextra -fPIC -shared \
+  -o /build/shim/posted.so /src/tests/micro/shim/posted.c -ldl \
+  > /build/log/shim.log 2>&1 &
+pids="$pids $!:shim"
+failed=0
+for job in $pids; do
+  if ! wait ${job%%:*}; then
+    echo "---- ${job#*:} did not compile"
+    head -n 60 /build/log/${job#*:}.log
+    failed=1
+  elif [ -s /build/log/${job#*:}.log ]; then
+    echo "---- ${job#*:}: compiler output"
+    head -n 30 /build/log/${job#*:}.log
+  fi
+done
+[ $failed = 0 ]
+# Every library the binaries load, and the two HIP opens at run time.
+export LD_LIBRARY_PATH=$ROCM/lib
+libs=$(ldd /build/bin/* $ROCM/lib/libamdhip64.so \
+  $ROCM/lib/libhsa-runtime64.so | awk '/=> \//{print $3}' | sort -u)
+: > /build/libdirs
+for lib in $libs; do
+  real=$(readlink -f $lib)
+  mkdir -p /build/rootfs$(dirname $lib) /build/rootfs$(dirname $real)
+  # One copy of each file, at its real path; other names link to it.
+  [ -e /build/rootfs$real ] || cp $real /build/rootfs$real
+  [ $lib = $real ] || ln -sf $real /build/rootfs$lib
+  for path in $lib $real; do
+    case $path in $ROCM/*|/opt/*) dirname $path >> /build/libdirs ;; esac
+  done
+done
+sort -u -o /build/libdirs /build/libdirs
+cp -L /lib64/ld-linux-x86-64.so.2 /build/rootfs/lib64/
+"""
+
+
+def step_build(a):
+    """Compile the tests and collect the libraries they load."""
+    build = a.work / "build"
+    build.mkdir(parents=True, exist_ok=True)
+    toolchain = a.toolchain or a.guest_image
+    if not toolchain:
+        die("build needs --toolchain (or --guest-image): a Docker image "
+            "with a ROCm whose compiler targets " + a.arch)
+    say(f"build: compiling tests/micro for {a.arch} in {toolchain}")
+    t0 = time.time()
+    mounts = [(REPO, "/src", "ro"), (build, "/build", "rw")]
+    if (a.work / "base/nvme.h").exists():
+        mounts.append((a.work / "base", "/base", "ro"))
+    docker_run(toolchain, BUILD_SCRIPT, mounts=mounts,
+               env=[f"ROCM={a.rocm}", f"ARCH={a.arch}",
+                    f"COVERAGE={'ON' if a.coverage else 'OFF'}"])
+    bins = sorted(p.name for p in (build / "bin").iterdir())
+    kernels = {b: defined_kernels(build / "bin" / b) for b in bins}
+    (build / "build.json").write_text(json.dumps({
+        "toolchain": toolchain, "arch": a.arch, "coverage": a.coverage,
+        "binaries": bins, "kernels": kernels,
+        "nvme_ep": (build / "generated/nvme-ep-generated.h").exists(),
+        "libdirs": (build / "libdirs").read_text().split()}, indent=1) + "\n")
+    say(f"build: {len(bins)} binaries, "
+        f"{sum(len(k) for k in kernels.values())} GPU kernels, "
+        f"{time.time() - t0:.0f}s")
+
+
+def tests_fingerprint(a, binaries):
+    """What the tests segment is made of, by content."""
+    out = {"init": sha256(HERE / "guest/init")}
+    for b in binaries:
+        out[b] = sha256(a.work / "build/bin" / b)
+    return out
+
+
+def tree_fingerprint(root):
+    """One hash over the names and contents of every file under root."""
+    h = hashlib.sha256()
+    for path in sorted(Path(root).rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            h.update(f"{rel} -> {os.readlink(path)}\n".encode())
+        elif path.is_file():
+            h.update(f"{rel} {sha256(path)}\n".encode())
+    return h.hexdigest()
+
+
+def step_image(a):
+    """The initramfs, in two segments: the base and the tests."""
+    base, build, image = a.work / "base", a.work / "build", a.work / "image"
+    for need in (base / "base.json", build / "build.json"):
+        if not need.exists():
+            die(f"{need} is missing: run the step that makes it first")
+    image.mkdir(parents=True, exist_ok=True)
+    info = json.loads((build / "build.json").read_text())
+
+    base_seg = image / "base.cpio"
+    stamp = image / "base.stamp"
+    # By content: a toolchain or a guest image can change under the same
+    # paths. The firmware is generated by the rocjitsu image, whose name
+    # stands for it.
+    want = json.dumps({"rocjitsu": a.images["rocjitsu"],
+                       "base": tree_fingerprint(base),
+                       "libs": tree_fingerprint(build / "rootfs")})
+    if not (base_seg.exists() and stamp.exists()
+            and stamp.read_text() == want) or a.force:
+        say("image: base segment (modules, libraries, firmware)")
+        stage = image / "stage"
+        shutil.rmtree(stage, ignore_errors=True)
+        shutil.copytree(build / "rootfs", stage, symlinks=True)
+        for d in ("bin", "proc", "sys", "dev", "tmp", "run", "xmt/bin",
+                  "xmt/out", "lib/firmware/amdgpu"):
+            (stage / d).mkdir(parents=True, exist_ok=True)
+        shutil.copy(base / "busybox", stage / "bin/busybox")
+        shutil.copytree(base / "modules", stage / "modules")
+        # The firmware of the emulated device comes from the rocjitsu that
+        # serves it: the discovery table has to match that build.
+        fw = docker("run", "--rm", *LABELS, "--network", "none",
+                    "--entrypoint", "/bin/sh", a.images["rocjitsu"], "-c",
+                    "python3 /usr/local/bin/vfio_guest_firmware.py "
+                    "--generation gfx1250 --set full --output /out >&2 && "
+                    "tar -cf - -C /out .", stdout=subprocess.PIPE).stdout
+        unpack = subprocess.run(["tar", "-xf", "-", "-C",
+                                 str(stage / "lib/firmware/amdgpu")], input=fw)
+        if unpack.returncode != 0:
+            die("could not unpack the firmware the rocjitsu image generated")
+        compress_cpio(base_seg, root=stage)
+        shutil.rmtree(stage)
+        stamp.write_text(want)
+
+    say("image: tests segment")
+    libpath = ":".join(info["libdirs"])
+    env = (f"export LD_LIBRARY_PATH={libpath}\n"
+           "export HSA_HOTSWAP_DISABLE=1 HSA_HOTSWAP_ENABLE=0\n")
+    files = {"init": (0o100755, (HERE / "guest/init").read_bytes()),
+             "xmt/env": (0o100644, env.encode())}
+    for b in info["binaries"]:
+        files[f"xmt/bin/{b}"] = (0o100755, (build / "bin" / b).read_bytes())
+    compress_cpio(image / "tests.cpio", files=files)
+    shutil.copy(base / "vmlinuz", image / "vmlinuz")
+    sizes = {p.name: p.stat().st_size for p in
+             (image / "vmlinuz", base_seg, image / "tests.cpio")}
+    (image / "image.json").write_text(json.dumps(
+        {"sizes": sizes, "tests": tests_fingerprint(a, info["binaries"])},
+        indent=1) + "\n")
+    say("image: " + ", ".join(f"{k} {v / 1e6:.1f} MB"
+                              for k, v in sizes.items()))
+
+
+def check_image(a, binaries):
+    """Refuse an initramfs that does not hold what was last built: the VM
+    would run, and pass, tests that are not the ones in the tree."""
+    try:
+        packed = json.loads(
+            (a.work / "image/image.json").read_text())["tests"]
+    except (OSError, ValueError, KeyError):
+        die("the initramfs is missing or was made by an older xio-micro: "
+            "run image first")
+    now = tests_fingerprint(a, binaries)
+    stale = sorted("guest/init" if k == "init" else k
+                   for k in set(packed) | set(now)
+                   if packed.get(k) != now.get(k))
+    if stale:
+        die("the initramfs does not hold what was last built: "
+            f"{', '.join(stale)} changed since image ran. Run image again")
+
+
+def step_clean(a):
+    """Remove the containers of runs that are no longer there."""
+    found = docker("ps", "-a", "--filter", f"label={USER_LABEL}", "--format",
+                   '{{.ID}} {{.Label "xio-micro"}} {{.Names}}',
+                   stdout=subprocess.PIPE, text=True).stdout
+    stale = []
+    for line in found.splitlines():
+        cid, pid, name = (line.split() + ["", ""])[:3]
+        try:
+            os.kill(int(pid), 0)
+        except (ProcessLookupError, ValueError):
+            stale.append((cid, name))
+        except PermissionError:
+            pass
+    if stale:
+        # Not checked: one that is already on its way out is an error to
+        # Docker and the wanted result here.
+        docker("rm", "-f", *[cid for cid, _ in stale], check=False,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        say(f"clean: removed {len(stale)} containers of runs that are gone: "
+            + ", ".join(name for _, name in stale[:8])
+            + (" ..." if len(stale) > 8 else ""))
+    elif a.step == "clean":
+        say("clean: nothing to remove")
+
+
+# ---- run: what the rocjitsu image has --------------------------------------
+
+def rocjitsu_facts(a):
+    """The image's gfx1250 config and whether it has the pc-coverage
+    plugin: asked of the image once and kept, by image reference."""
+    ref = a.images["rocjitsu"]
+    cache = a.work / "cache" / (
+        "rocjitsu-" + hashlib.sha256(ref.encode()).hexdigest()[:16] + ".json")
+    try:
+        facts = json.loads(cache.read_text())
+        if facts["image"] == ref:
+            return facts
+    except (OSError, ValueError, KeyError):
+        pass
+    mark = "XMT-PC-COVERAGE"
+    text = docker("run", "--rm", *LABELS, "--network", "none", "--entrypoint",
+                  "/bin/sh", ref, "-c",
+                  f"cat {ROCJITSU_CONFIG} && echo && echo {mark} && "
+                  f"if [ -e {PC_COVERAGE_PLUGIN} ]; then echo yes; fi",
+                  stdout=subprocess.PIPE, text=True).stdout
+    config, _, plugin = text.partition(mark)
+    facts = {"image": ref, "config": json.loads(config),
+             "pc_coverage": plugin.strip() == "yes"}
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(cache, json.dumps(facts))
+    return facts
+
+
+def write_rocjitsu_config(a, path, plugins, sink="/out"):
+    """rocjitsu's gfx1250 config, with plugins writing to sink."""
+    cfg = dict(a.rocjitsu["config"])
+    if plugins:
+        cfg["plugins"] = {p: {} for p in plugins}
+        cfg["sinks"] = {"types": ["file"], "dir": sink}
+        if "race" in plugins:
+            cfg["wait_checking"] = "on"
+    path.write_text(json.dumps(cfg))
+
+
+# ---- run: local tier ------------------------------------------------------
+
+# As guest/init runs a binary: again with --resume after a case that hung
+# or crashed, for as long as each try gets further than the one before.
+LOCAL_SCRIPT = r"""
+set +e
+attempt() {
+  timeout -s KILL "$XMT_TIMEOUT" rocjitsu --gpus-per-node "$XMT_GPUS" \
+    --config /out/rocjitsu.json -- "/xmt/bin/$XMT_BINARY" \
+    --state /out/state ${XMT_FILTER:+--filter "$XMT_FILTER"} "$@" \
+    >> /out/tap.log 2>> /out/stderr.log
+}
+attempt
+rc=$?
+tries=0
+last=
+while { [ $rc = 124 ] || [ $rc = 125 ]; } && [ $tries -lt 60 ]; do
+  at=
+  read -r at _ < /out/state
+  if [ -z "$at" ] || [ "$at" = "$last" ]; then break; fi
+  last=$at
+  tries=$((tries + 1))
+  attempt --resume
+  rc=$?
+  [ $rc != 0 ] || rc=1
+done
+echo $rc > /out/rc
+"""
+
+
+def run_local_one(a, binary, known, tag=""):
+    info = json.loads((a.work / "build/build.json").read_text())
+    out = a.results / "local" / (binary + tag)
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    plugins = ["logging", "instruction-mix", "race"]
+    if info.get("coverage") and a.rocjitsu["pc_coverage"]:
+        plugins.append("pc-coverage")
+    write_rocjitsu_config(a, out / "rocjitsu.json", plugins)
+    (out / "exclude").write_text(exclude_file(known))
+    # The libraries the tests were built against, at the paths they were
+    # found at; the directories outermost first, so none hides another.
+    dirs = sorted(info["libdirs"], key=len)
+    tops = [d for d in dirs
+            if not any(d.startswith(o + "/") for o in dirs if o != d)]
+    lib_mounts = [(a.work / "build/rootfs" / d.lstrip("/"), d, "ro")
+                  for d in tops]
+    t0 = time.time()
+    if STOP.is_set():
+        raise Infra("the run was stopped")
+    with open(out / "docker.log", "wb") as log:
+        docker_run(a.images["rocjitsu"], LOCAL_SCRIPT,
+                   mounts=lib_mounts + [(a.work / "build/bin", "/xmt/bin",
+                                         "ro"), (out, "/out", "rw")],
+                   env=["XMT_TIER=local", f"XMT_REQUIRE={LOCAL_REQUIRE}",
+                        "XMT_EXCLUDE_FILE=/out/exclude",
+                        f"XMT_CASE_TIMEOUT={a.case_timeout}",
+                        f"XMT_BINARY={binary}", f"XMT_GPUS={GPUS}",
+                        f"XMT_TIMEOUT={a.timeout}",
+                        f"XMT_FILTER={a.filter or ''}",
+                        f"LD_LIBRARY_PATH={':'.join(info['libdirs'])}",
+                        "LLVM_PROFILE_FILE=/out/%p.profraw"],
+                   extra=["--init"], check=False, stdout=log,
+                   stderr=subprocess.STDOUT)
+    tap = parse_tap(tap_lines(out / "tap.log"), known)
+    try:
+        rc = int((out / "rc").read_text())
+    except (OSError, ValueError):
+        rc = None
+    cases = judge_exit(
+        tap, rc, "the container left no exit status:\n"
+        + tail(out / "docker.log", 8) + "\n" + tail(out / "stderr.log", 8),
+        bool(a.filter))
+    return {"tier": "local", "binary": binary, "cases": cases,
+            "rc": "?" if rc is None else str(rc), "flakes": [],
+            "seconds": time.time() - t0, "attempts": 1, "dir": str(out)}
+
+
+# ---- run: vm tier ---------------------------------------------------------
+
+def vfio_dev(dev_id, bus):
+    return json.dumps({"driver": "vfio-user-pci", "id": dev_id, "bus": bus,
+                       "rombar": 0, "x-msg-timeout": 60000,
+                       "socket": {"path": f"/run/vfu/{dev_id}.sock",
+                                  "type": "unix"}})
+
+
+def vm_servers(a):
+    """{device: (image, command)}: the vfio-user servers of a micro VM.
+
+    Each GPU is a rocjitsu of its own: one rocjitsu that serves several
+    functions does not let a kernel store to another device's BAR.
+    """
+    servers = {}
+    for n in range(GPUS):
+        servers[f"gpu{n}"] = (
+            a.images["rocjitsu"],
+            f"rocjitsu --config /out/gpu{n}/rocjitsu.json "
+            f"--vfio-socket /run/vfu/gpu{n}.sock")
+    for role in ("ringee", "ringer"):
+        servers[role] = (a.images["doorbell"],
+                         f"vfu-doorbell --role {role} "
+                         f"--socket /run/vfu/{role}.sock")
+    return servers
+
+
+def kernel_words(a, binaries):
+    """The kernel command line of a micro VM."""
+    words = ["console=ttyS0", "rdinit=/init", "panic=-1", "quiet",
+             "loglevel=4",
+             # The two GPUs probe side by side, not one after the other.
+             "driver_async_probe=amdgpu",
+             f"xmt.run={','.join(binaries)}", f"xmt.gpus={GPUS}",
+             f"xmt.require={VM_REQUIRE}", f"xmt.timeout={a.timeout}",
+             f"xmt.case-timeout={a.case_timeout}"]
+    return words + [f"amdgpu.{p}" for p in AMDGPU_PARAMS.split()]
+
+
+def qemu_args(a, servers, binaries):
+    """QEMU's arguments for a micro VM whose files are under /out."""
+    args = ["-object",
+            f"memory-backend-memfd,id=mem,size={a.memory}M,share=on",
+            "-machine", "q35,accel=kvm,memory-backend=mem",
+            "-cpu", "host,phys-bits=42",
+            "-smp", str(a.cpus), "-m", str(a.memory),
+            "-global", "q35-pcihost.pci-hole64-size=1024G",
+            "-nodefaults", "-display", "none", "-no-reboot",
+            # ttyS0 is the kernel's console, ttyS1 the tests' channel and
+            # ttyS2 carries a tar of the guest's output directory.
+            "-serial", "file:/out/console.log",
+            "-serial", "file:/out/tap.log",
+            "-serial", "file:/out/artifacts.tar",
+            "-kernel", "/out/vmlinuz", "-initrd", "/out/initramfs",
+            "-append", " ".join(kernel_words(a, binaries)),
+            # A store by one vfio-user device to another's BAR: QEMU
+            # announces the peers' BARs and waits for each write.
+            "-global", "vfio-user-pci.x-peer-mmio=on",
+            "-global", "vfio-user-pci.x-no-posted-writes=on"]
+    port = 0
+    for dev in servers:
+        port += 1
+        args += ["-device",
+                 f"pcie-root-port,id=rp{port},chassis={port},slot={port}",
+                 "-device", vfio_dev(dev, f"rp{port}")]
+    # QEMU's own NVMe controller, which no guest driver binds: the tests
+    # drive it from user space. Shadow doorbells and ioeventfd are off so
+    # that every store to a doorbell reaches the device model.
+    port += 1
+    args += ["-global", "nvme.dbcs=off", "-global", "nvme.ioeventfd=off",
+             "-device",
+             f"pcie-root-port,id=rp{port},chassis={port},slot={port}",
+             "-drive", "if=none,id=nv0,format=raw,cache=unsafe,"
+                       "file=/out/nvme0.img",
+             "-device",
+             f"nvme,drive=nv0,serial=XMT0,max_ioqpairs=128,bus=rp{port}"]
+    return args
+
+
+def stop_container(name, proc):
+    """Kill a container and collect the docker client that ran it."""
+    subprocess.run(["docker", "kill", name], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+    try:
+        proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+class LogWatch:
+    """Looks for the race signature in logs that are still being written,
+    reading only what was added since the last look."""
+
+    def __init__(self, paths):
+        self.at = {p: 0 for p in paths}
+
+    def raced(self):
+        hit = False
+        for path, at in self.at.items():
+            try:
+                with open(path, "rb") as f:
+                    # Back a little, for a signature a read cut in two.
+                    f.seek(max(0, at - 32))
+                    data = f.read()
+                    self.at[path] = f.tell()
+            except OSError:
+                continue
+            hit = hit or bool(RACE_SIGNATURE.search(data))
+        return hit
+
+
+def boot_vm(a, shard, binaries, known, attempt, pc_coverage):
+    """One micro VM running binaries.
+
+    Returns {"out": its results directory, "raced_tap": the size of
+    tap.log when the race signature was first seen, or None, "stopped":
+    why the VM was killed, or None, "infra": what went wrong that is not
+    the tests', or None}. Raises Infra when the VM could not be started.
+    """
+    marks = [("start", time.time())]
+    out = a.results / "vm" / shard
+    if attempt > 1:
+        out = out.with_name(f"{shard}.try{attempt}")
+    shutil.rmtree(out, ignore_errors=True)
+    (out / "run").mkdir(parents=True)
+    image = a.work / "image"
+    servers = vm_servers(a)
+    for n in range(GPUS):
+        # A sink directory for each GPU: both write the same file names.
+        (out / f"gpu{n}").mkdir()
+        write_rocjitsu_config(a, out / f"gpu{n}/rocjitsu.json",
+                              ["pc-coverage"] if pc_coverage else [],
+                              sink=f"/out/gpu{n}")
+
+    # A third initramfs segment carries what differs from run to run.
+    files = {"xmt/exclude": (0o100644, exclude_file(known).encode())}
+    if a.filter:
+        files["xmt/filter"] = (0o100644, a.filter.encode() + b"\n")
+    cfg_seg = out / "config.cpio"
+    compress_cpio(cfg_seg, files=files)
+    with open(out / "initramfs", "wb") as dst:
+        for seg in (image / "base.cpio", image / "tests.cpio", cfg_seg):
+            dst.write(seg.read_bytes())
+    shutil.copy(image / "vmlinuz", out / "vmlinuz")
+    with open(out / "nvme0.img", "wb") as f:
+        f.truncate(NVME_MIB << 20)
+
+    name = f"xmt-{os.getpid()}-{shard}-{attempt}"
+    procs = {}
+    result = {"out": out, "raced_tap": None, "stopped": None, "infra": None}
+    docker_log = open(out / "docker.log", "wb")
+
+    def exited():
+        for dev, proc in procs.items():
+            if proc.poll() is not None:
+                return (f"the {dev} server exited with status "
+                        f"{proc.returncode} while the VM needed it:\n"
+                        + tail(out / f"{dev}.log", 12) + "\n"
+                        + tail(out / "docker.log", 4))
+        return None
+
+    def said():
+        try:
+            return (out / "tap.log").read_bytes()
+        except OSError:
+            return b""
+
+    try:
+        preload = []
+        if a.shim:
+            preload = ["-v", f"{a.work / 'build/shim'}:/shim:ro",
+                       "-e", "LD_PRELOAD=/shim/posted.so"]
+        for dev, (img, cmd) in servers.items():
+            if STOP.is_set():
+                raise Infra("the run was stopped")
+            # Each server logs to a file of its own, which is also where
+            # the socket race is watched for while the VM runs. The
+            # time-out is for a run killed too hard to clean up after.
+            line = (f"exec timeout -s KILL {a.vm_timeout + 60} {cmd} "
+                    f"> /out/{dev}.log 2>&1")
+            procs[dev] = subprocess.Popen(
+                ["docker", "run", "--rm", "--name", f"{name}-{dev}", *LABELS,
+                 "--network", "none", "-u", ids(),
+                 "--ulimit", "nofile=65536:65536",
+                 "-v", f"{out / 'run'}:/run/vfu", "-v", f"{out}:/out",
+                 *preload, "--entrypoint", "/bin/sh", img, "-c", line],
+                stdout=docker_log, stderr=subprocess.STDOUT)
+        marks.append(("servers-started", time.time()))
+        deadline = time.time() + 30
+        while not all((out / "run" / f"{d}.sock").is_socket()
+                      for d in servers):
+            if exited():
+                raise Infra(exited())
+            if time.time() > deadline:
+                raise Infra("a vfio-user server made no socket in 30 s:\n"
+                            + "\n".join(f"{d}: " + tail(out / f"{d}.log", 4)
+                                        for d in servers))
+            time.sleep(0.05)
+        marks.append(("sockets-up", time.time()))
+
+        qemu = ["docker", "run", "--rm", "--name", f"{name}-qemu", *LABELS,
+                "--network", "none", "-u", ids(),
+                "--shm-size", f"{a.memory + 64}m",
+                "-v", f"{out}:/out", "-v", f"{out / 'run'}:/run/vfu",
+                "--device", "/dev/kvm",
+                "--group-add", str(os.stat("/dev/kvm").st_gid),
+                "--entrypoint", QEMU_BIN, a.images["qemu"],
+                *qemu_args(a, servers, binaries)]
+        watch = LogWatch([out / f"{d}.log" for d in servers])
+        raced_at = died_at = None
+        with open(out / "qemu.log", "wb") as log:
+            log.write((" ".join(qemu) + "\n").encode())
+            log.flush()
+            if STOP.is_set():
+                raise Infra("the run was stopped")
+            proc = subprocess.Popen(qemu, stdout=log,
+                                    stderr=subprocess.STDOUT)
+            deadline = time.time() + a.vm_timeout
+            while proc.poll() is None:
+                time.sleep(0.1)
+                now = time.time()
+                if raced_at is None and watch.raced():
+                    raced_at = now
+                    try:
+                        result["raced_tap"] = (out / "tap.log").stat().st_size
+                    except OSError:
+                        result["raced_tap"] = 0
+                # A server that goes before the guest is done takes the
+                # tests with it. One that goes after is how every VM
+                # ends: QEMU has closed its socket.
+                if died_at is None and exited() \
+                        and b"XMT-DONE" not in said():
+                    died_at = now
+                    result["infra"] = exited()
+                # The socket race leaves a vCPU waiting in QEMU for a
+                # minute at a time, and a VM whose device server is gone
+                # has nothing left to test. A moment for the guest to say
+                # what it can, then stop it.
+                why = None
+                if raced_at and now > raced_at + 2:
+                    why = "the vfio-user socket race"
+                elif died_at and now > died_at + 3:
+                    why = "a device server exited"
+                elif now > deadline:
+                    why = f"--vm-timeout ({a.vm_timeout} s)"
+                elif STOP.is_set():
+                    why = "the run was stopped"
+                if why:
+                    log.write(f"\nxio-micro: stopped the VM: {why}\n"
+                              .encode())
+                    log.flush()
+                    result["stopped"] = why
+                    stop_container(f"{name}-qemu", proc)
+        marks.append(("vm-exited", time.time()))
+        if not said() and not result["stopped"]:
+            raise Infra(f"QEMU exited with status {proc.returncode} and "
+                        "the guest said nothing:\n"
+                        + tail(out / "qemu.log", 12))
+    finally:
+        # Killed, not stopped: the servers hold nothing worth a grace
+        # period, and --rm removes each once it is gone. Not waited for
+        # either: some Docker daemons take ten seconds over a kill.
+        subprocess.Popen(["docker", "kill", f"{name}-qemu",
+                          *[f"{name}-{dev}" for dev in procs]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        threading.Thread(target=lambda: [p.wait() for p in procs.values()],
+                         daemon=True).start()
+        docker_log.close()
+        for junk in ("initramfs", "vmlinuz", "nvme0.img"):
+            (out / junk).unlink(missing_ok=True)
+        shutil.rmtree(out / "run", ignore_errors=True)
+        marks.append(("cleaned-up", time.time()))
+        (out / "timing.json").write_text(json.dumps(
+            {name: round(t - marks[0][1], 2) for name, t in marks}) + "\n")
+    return result
+
+
+def read_vm(a, vm, binaries, known):
+    """What one VM reported on its test channel.
+
+    Returns ({binary: cases}, done, (GPU state, uptime)).
+    """
+    out = vm["out"]
+    chunks, ended, current = {}, {}, None
+    done, gpu = False, ("absent", 0.0)
+    for at, line in tap_lines(out / "tap.log"):
+        m = re.match(r"^XMT-BEGIN (\S+)", line)
+        if m:
+            current = m.group(1)
+            chunks[current] = []
+            continue
+        m = re.match(r"^XMT-END (\S+) rc=(\d+)", line)
+        if m:
+            ended[m.group(1)] = int(m.group(2))
+            current = None
+            continue
+        if current:
+            chunks[current].append((at, line))
+            continue
+        m = re.match(r"^XMT-GPU (\w+) uptime=([\d.]+)s", line)
+        if m:
+            gpu = (m.group(1), float(m.group(2)))
+        done = done or line.startswith("XMT-DONE")
+    why = f": {vm['stopped']}" if vm["stopped"] else ""
+    results = {}
+    for b in binaries:
+        if b not in chunks:
+            results[b] = [synthetic(
+                "startup", "missing",
+                "the guest never started this binary" + why)]
+            continue
+        results[b] = judge_exit(
+            parse_tap(chunks[b], known), ended.get(b),
+            "the VM stopped before the binary finished" + why,
+            bool(a.filter))
+    last = results[binaries[-1]]
+    if not done and not any(c["name"] in ("exit", "startup")
+                            for cs in results.values() for c in cs):
+        last.append(synthetic(
+            "exit", "missing",
+            "no XMT-DONE: the VM stopped before the guest finished" + why))
+    if vm["infra"]:
+        last.append(synthetic("infrastructure", "fail", vm["infra"]))
+    # Every device the guest was told to require is checked by a probe,
+    # except the GPUs: a VM that bound fewer than it was given reports
+    # it here, and no case would notice unless one needs two.
+    if done and gpu[0] != "ready":
+        last.append(synthetic(
+            "gpus", "fail",
+            f"the guest's GPUs were {gpu[0]}, not ready: see console.log"))
+    # What the guest sent out. A VM that was stopped sent nothing whole.
+    # An empty tar is the same loss as a torn one: it is how a VM killed
+    # while writing it ends, and the profiles of that VM are gone.
+    try:
+        if (out / "artifacts.tar").stat().st_size:
+            with tarfile.open(out / "artifacts.tar") as tar:
+                # This tar is whatever arrived on a serial port. The data
+                # filter keeps a member from writing outside the
+                # directory, through an absolute path or a link.
+                tar.extractall(out / "artifacts", filter="data")
+        elif done:
+            last.append(synthetic(
+                "artifacts", "fail", "the guest sent no output at all, "
+                "so coverage lacks this VM"))
+    except (OSError, tarfile.TarError) as err:
+        if done:
+            last.append(synthetic(
+                "artifacts", "fail", "the guest's output did not arrive "
+                f"whole, so coverage lacks this VM: {err}"))
+    return results, done, gpu
+
+
+def only_the_race(results, raced_tap):
+    """True when the socket race explains every bad case of a VM: each is
+    a hang, or a case that never reported, at or after the moment the
+    signature appeared."""
+    bad = 0
+    for cases in results.values():
+        before = max((c["index"] for c in cases
+                      if c["at"] is not None and c["at"] < raced_tap),
+                     default=0)
+        for c in cases:
+            if c["status"] not in BAD:
+                continue
+            bad += 1
+            if c["status"] not in ("hang", "missing"):
+                return False
+            if c["at"] is not None and c["at"] < raced_tap:
+                return False
+            if c["at"] is None and 0 < c["index"] < before:
+                return False
+    return bad > 0
+
+
+def run_vm_shard(a, shard, binaries, known, pc_coverage):
+    t0 = time.time()
+    flakes, carried = [], []
+    for attempt in range(1, a.retries + 2):
+        vm = boot_vm(a, shard, binaries, known, attempt, pc_coverage)
+        results, done, gpu = read_vm(a, vm, binaries, known)
+        raced = vm["raced_tap"] is not None
+        # The single-socket race wedges the VM. It is the emulation
+        # stack's, not the code under test's: boot the shard again, but
+        # only when the race accounts for everything that went wrong.
+        if raced and attempt <= a.retries and not STOP.is_set() \
+                and only_the_race(results, vm["raced_tap"]):
+            flakes.append({"attempt": attempt, "dir": str(vm["out"]),
+                           "cases": results})
+            # What a discarded attempt found beyond the race is kept.
+            carried += [(b, dict(c, detail=f"in attempt {attempt}, which "
+                                 "was discarded for the vfio-user socket "
+                                 f"race:\n{c['detail']}"))
+                        for b, cs in results.items() for c in cs
+                        if c["status"] in ("fail", "crash", "xpass")]
+            continue
+        break
+    for b, c in carried:
+        mine = [x for x in results[b] if x["name"] == c["name"]]
+        if not mine:
+            results[b].append(c)
+        elif mine[0]["status"] not in FAILING:
+            mine[0].update(status=c["status"], detail=c["detail"])
+    return [{"tier": "vm", "binary": b, "cases": results[b],
+             "rc": "done" if done else "no XMT-DONE", "gpu": gpu,
+             "seconds": time.time() - t0, "attempts": attempt,
+             "raced": raced, "shard": shard, "dir": str(vm["out"]),
+             "flakes": [dict(f, cases=f["cases"][b]) for f in flakes]}
+            for b in binaries]
+
+
+def guarded(tier, binaries, tag, fn):
+    """Run one shard. Whatever stops it from running at all becomes a
+    failing case of its own, so the other shards are still reported."""
+    try:
+        return [dict(r, rep=tag) for r in fn()]
+    except Exception as err:
+        what = str(err) if isinstance(err, Infra) else \
+            f"{type(err).__name__}: {err}"
+        return [{"tier": tier, "binary": b, "rc": "?", "seconds": 0.0,
+                 "attempts": 1, "dir": "", "rep": tag, "flakes": [],
+                 "gpu": ("absent", 0.0), "raced": False,
+                 "cases": [synthetic("infrastructure", "fail", what)]}
+                for b in binaries]
+
+
+def step_run(a):
+    info_path = a.work / "build/build.json"
+    if not info_path.exists():
+        die(f"{info_path} is missing: run build (and image, for the vm tier)")
+    info = json.loads(info_path.read_text())
+    binaries = info["binaries"]
+    if a.only:
+        binaries = [b for b in binaries
+                    if any(fnmatch.fnmatch(b, g) for g in a.only.split(","))]
+        if not binaries:
+            die(f"--only {a.only} matches none of the binaries: "
+                + ", ".join(info["binaries"]))
+    if not binaries:
+        die("the build has no binaries")
+    if a.repeat < 1:
+        die("--repeat must be at least 1")
+    if a.filter is not None and (not a.filter or "\n" in a.filter):
+        die("--filter takes a glob, on one line")
+    tiers = ["local", "vm"] if a.tier == "all" else [a.tier]
+    if "vm" in tiers:
+        check_image(a, info["binaries"])
+        if not os.path.exists("/dev/kvm"):
+            die("the vm tier needs /dev/kvm")
+        if a.shim and not (a.work / "build/shim/posted.so").exists():
+            die("the build has no posted-write shim: run build again, or "
+                "pass --no-shim")
+    issues = None if a.known_issues == "none" else a.known_issues
+    known = {t: load_known_issues(issues, t) for t in tiers}
+    step_clean(a)
+    # Before the pool: every shard reads this, none should have to make it.
+    a.rocjitsu = rocjitsu_facts(a)
+    pc_coverage = bool(info.get("coverage")) and a.rocjitsu["pc_coverage"]
+    shutil.rmtree(a.results, ignore_errors=True)
+    a.results.mkdir(parents=True)
+    runs = []
+    t0 = time.time()
+    pool = concurrent.futures.ThreadPoolExecutor(a.jobs)
+    try:
+        futures = []
+        for rep in range(a.repeat):
+            tag = f".r{rep + 1}" if a.repeat > 1 else ""
+            if "local" in tiers:
+                for b in binaries:
+                    futures.append(pool.submit(
+                        guarded, "local", [b], tag,
+                        lambda b=b, tag=tag: [
+                            run_local_one(a, b, known["local"], tag)]))
+            if "vm" in tiers:
+                shards = [[b] for b in binaries] if a.shard else [binaries]
+                for group in shards:
+                    shard = (group[0] if a.shard else "all") + tag
+                    futures.append(pool.submit(
+                        guarded, "vm", group, tag,
+                        lambda g=group, s=shard: run_vm_shard(
+                            a, s, g, known["vm"], pc_coverage)))
+        for f in futures:
+            runs += f.result()
+    except BaseException:
+        # Stop what runs before leaving: the pool would start what is
+        # still queued, and a container outlives the client that ran it.
+        STOP.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        kill_my_containers()
+        pool.shutdown(wait=True)
+        kill_my_containers()
+        raise
+    pool.shutdown()
+    summary = summarize(a, runs, tiers, time.time() - t0)
+    (a.results / "results.json").write_text(json.dumps(
+        {"runs": runs, "summary": summary,
+         "setup": {"rocjitsu_image": a.images["rocjitsu"],
+                   "pc_coverage": pc_coverage, "shim": a.shim,
+                   "tiers": tiers}}, indent=1) + "\n")
+    write_junit(a.results / "junit.xml", runs)
+    print_summary(runs, summary)
+    return summary["ok"]
+
+
+def summarize(a, runs, tiers, seconds):
+    counts = {}
+    for r in runs:
+        for c in r["cases"]:
+            key = (r["tier"], c["status"])
+            counts[key] = counts.get(key, 0) + 1
+    table = {t: {s: n for (tt, s), n in counts.items() if tt == t}
+             for t in tiers}
+    bad = sum(n for (t, s), n in counts.items() if s in FAILING)
+    problems = []
+    for t in tiers:
+        # A run that ran nothing has shown nothing.
+        if not table[t].get("pass"):
+            problems.append(
+                f"no case passed in the {t} tier"
+                + (f": does --filter '{a.filter}' match a case?"
+                   if a.filter and not bad else ""))
+    shards = {(r["shard"], r["rep"]): r for r in runs if "shard" in r}
+    reboots = 0
+    for (shard, _), r in shards.items():
+        reboots += len(r["flakes"])
+        if len(r["flakes"]) > a.max_reboots:
+            problems.append(
+                f"{shard} was booted again {len(r['flakes'])} times after "
+                "the vfio-user socket race; --max-reboots allows "
+                f"{a.max_reboots}")
+    return {"tiers": table, "seconds": round(seconds, 1),
+            "ok": bad == 0 and not problems, "bad": bad,
+            "problems": problems, "vm_boots": len(shards) + reboots,
+            "vm_reboots_for_socket_race": reboots}
+
+
+def print_summary(runs, summary):
+    for r in runs:
+        where = f"[{r['tier']}{r.get('rep', '')}] {r['binary']}"
+        # What the runner itself has to say comes first: it is usually
+        # the reason for the rest.
+        for c in sorted(r["cases"], key=lambda c: c["index"] != 0):
+            if c["status"] not in FAILING or \
+                    (c["status"] == "missing" and c["index"]):
+                continue
+            print(f"  {c['status'].upper():7} {where}: {c['name']}")
+            for line in c["detail"].splitlines()[:16]:
+                print(f"            {line}")
+        lost = [c["index"] for c in r["cases"]
+                if c["status"] == "missing" and c["index"]]
+        if lost:
+            print(f"  MISSING {where}: {len(lost)} cases never reported, "
+                  f"from case {lost[0]} on: the binary died or was killed")
+    # What the tests, and the kernel or the emulator, said last: once for
+    # each VM or container with a bad case in it.
+    shown = set()
+    for r in runs:
+        d = r["dir"]
+        if not d or d in shown \
+                or not any(c["status"] in BAD for c in r["cases"]):
+            continue
+        shown.add(d)
+        for log in ("tap.log",
+                    "console.log" if r["tier"] == "vm" else "stderr.log"):
+            text = tail(Path(d) / log, 12)
+            if text:
+                print(f"  ---- the end of {d}/{log}")
+                for line in text.splitlines():
+                    print(f"       {line}")
+    for r in runs:
+        st = {}
+        for c in r["cases"]:
+            st[c["status"]] = st.get(c["status"], 0) + 1
+        extra = ""
+        if r["tier"] == "vm":
+            extra = f" gpu-ready={r['gpu'][1]:.1f}s attempts={r['attempts']}"
+        print(f"  {r['tier']:5} {r['binary'] + r.get('rep', ''):20} " +
+              " ".join(f"{k}={v}" for k, v in sorted(st.items())) +
+              f"  {r['seconds']:.1f}s{extra}")
+    for tier, st in summary["tiers"].items():
+        say(f"{tier}: " + (", ".join(f"{n} {s}" for s, n in
+                                     sorted(st.items())) or "nothing ran"))
+    if summary["vm_reboots_for_socket_race"]:
+        say(f"{summary['vm_reboots_for_socket_race']} of "
+            f"{summary['vm_boots']} VM boots were discarded for the "
+            "vfio-user socket race and made again")
+    for problem in summary["problems"]:
+        say(problem)
+    say(f"{'PASS' if summary['ok'] else 'FAIL'} in {summary['seconds']}s")
+
+
+def write_junit(path, runs):
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>', "<testsuites>"]
+
+    def suite(name, cases, seconds, discarded):
+        failing = sum(c["status"] in FAILING for c in cases)
+        skips = sum(c["status"] in ("skip", "known", "xfail") for c in cases)
+        if discarded:
+            failing, skips = 0, skips + failing
+        lines.append(f"<testsuite name={quoteattr(name)} "
+                     f'tests="{len(cases)}" failures="{failing}" '
+                     f'skipped="{skips}" time="{seconds:.2f}">')
+        for c in cases:
+            t = (c["ms"] or 0) / 1000
+            lines.append(f"<testcase classname={quoteattr(name)} "
+                         f'name={quoteattr(c["name"])} time="{t:.3f}">')
+            if c["status"] in FAILING and discarded:
+                # Not a verdict, since the shard was run again; kept so
+                # the file shows how often, and where, the race struck.
+                lines.append("<skipped message=" + quoteattr(
+                    f"{c['status']}, in an attempt discarded for the "
+                    "vfio-user socket race") + "/>")
+            elif c["status"] in FAILING:
+                lines.append(f"<failure message={quoteattr(c['status'])}>"
+                             f"{escape(c['detail'])}</failure>")
+            elif c["status"] in ("skip", "known", "xfail"):
+                lines.append(f"<skipped message="
+                             f"{quoteattr(c['status'] + ': ' + c['detail'])}"
+                             "/>")
+            lines.append("</testcase>")
+        lines.append("</testsuite>")
+
+    for r in runs:
+        name = f"xio-micro.{r['tier']}.{r['binary']}{r.get('rep', '')}"
+        for flake in r["flakes"]:
+            suite(f"{name}.discarded-attempt-{flake['attempt']}",
+                  flake["cases"], 0.0, True)
+        suite(name, r["cases"], r["seconds"], False)
+    lines.append("</testsuites>")
+    path.write_text("\n".join(lines) + "\n")
+
+
+# ---- report ---------------------------------------------------------------
+
+COVERAGE_SCRIPT = r"""
+L=$ROCM/llvm/bin
+profs=$(find /results -name '*.profraw' -size +0)
+[ -n "$profs" ] || { echo "the run left no profiles"; exit 3; }
+$L/llvm-profdata merge -sparse $profs -o /results/coverage/host.profdata
+objs=""
+for b in /build/bin/*; do objs="$objs -object $b"; done
+objs=${objs# -object }
+$L/llvm-cov report $objs -instr-profile=/results/coverage/host.profdata \
+  /src/src /src/tests/micro > /results/coverage/host.txt
+$L/llvm-cov export -format=lcov $objs \
+  -instr-profile=/results/coverage/host.profdata /src/src /src/tests/micro \
+  > /results/coverage/host.lcov
+$L/llvm-cov show -format=html $objs -output-dir=/results/coverage/html \
+  -instr-profile=/results/coverage/host.profdata /src/src /src/tests/micro \
+  > /dev/null
+"""
+
+
+def gpu_coverage(info, runs):
+    """Which GPU kernels ran, from rocjitsu's instruction-mix records of
+    the local tier, against the kernels each binary defines, and what its
+    race detector found. Also the local runs that left no such records."""
+    out, unobserved = {}, []
+    for binary, defined in info["kernels"].items():
+        ran, mnemonics, instructions, races = {}, set(), 0, []
+        for r in runs:
+            if r["tier"] != "local" or r["binary"] != binary or not r["dir"]:
+                continue
+            d = Path(r["dir"])
+            mix = d / "instruction-mix.log"
+            race = d / "race.log"
+            # Kernels that ran with a plugin not loaded would read as "no
+            # kernels" and "no findings".
+            if any(c["status"] == "pass" for c in r["cases"]):
+                unobserved += [f"{binary}{r.get('rep', '')} has no {p.name}"
+                               for p in (mix, race) if not p.exists()]
+            if mix.exists():
+                for line in mix.read_text(errors="replace").splitlines():
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if rec.get("record") == "dispatch":
+                        sym = rec.get("kernel_symbol", "")
+                        ran[sym] = ran.get(sym, 0) + 1
+                        instructions += rec.get("wave_instructions", 0)
+                    mnemonics.update(rec.get("mnemonics", {}))
+            if race.exists():
+                races += [ln for ln in
+                          race.read_text(errors="replace").splitlines()
+                          if RACE_FINDING.match(ln)]
+        out[binary] = {
+            "defined": defined,
+            "ran": sorted(k for k in defined if k in ran),
+            "never_ran": sorted(k for k in defined if k not in ran),
+            "dispatches": sum(ran.values()),
+            "wave_instructions": instructions,
+            "mnemonics": len(mnemonics),
+            "race_findings": races[:50],
+        }
+    return out, unobserved
+
+
+def gpu_line_coverage(a, info, runs):
+    """Line coverage of device code from the pc-coverage records of every
+    run: gpu-line-cov.py, in the toolchain container, where llvm-dwarfdump
+    is. Returns (its JSON summary, "") or (None, why there is none)."""
+    logs = {}
+    for r in runs:
+        if not r["dir"]:
+            continue
+        d = Path(r["dir"])
+        found = [d / "pc-coverage.log"] if r["tier"] == "local" else \
+            sorted(d.glob("gpu*/pc-coverage.log"))
+        logs.setdefault(r["binary"], [])
+        logs[r["binary"]] += [p for p in found if p.exists()]
+    if not any(logs.values()):
+        return None, "failed: the run left no pc-coverage records"
+    args = []
+    for binary in info["binaries"]:
+        args += ["--binary", f"/build/bin/{binary}"]
+        for log in logs.get(binary, []):
+            args += ["--log", f"/results/{log.relative_to(a.results)}"]
+    p = docker("run", "--rm", *LABELS, "--network", "none", "-u", ids(),
+               "-e", "HOME=/tmp", "-e", f"ROCM={a.rocm}",
+               "-v", f"{REPO}:/src:ro", "-v", f"{a.work / 'build'}:/build:ro",
+               "-v", f"{a.results}:/results", "--entrypoint", "python3",
+               info["toolchain"], "/src/tests/micro/rocjitsu/gpu-line-cov.py",
+               *args, "--only", "/src/",
+               "--lcov", "/results/coverage/gpu.lcov",
+               "--json", "/results/coverage/gpu.json", check=False,
+               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (a.results / "coverage/gpu.txt").write_text(p.stdout)
+    if p.returncode != 0:
+        return None, ("failed: gpu-line-cov.py left with status "
+                      f"{p.returncode}; see `coverage/gpu.txt`")
+    return json.loads((a.results / "coverage/gpu.json").read_text()), ""
+
+
+def step_report(a):
+    res_path = a.results / "results.json"
+    if not res_path.exists():
+        die(f"{res_path} is missing: run first")
+    res = json.loads(res_path.read_text())
+    runs, setup = res["runs"], res["setup"]
+    info = json.loads((a.work / "build/build.json").read_text())
+    cov_dir = a.results / "coverage"
+    cov_dir.mkdir(exist_ok=True)
+    failures = []
+
+    gpu, unobserved = gpu_coverage(info, runs)
+    failures += [f"rocjitsu's plugins left no record: {u}"
+                 for u in unobserved]
+    host = host_error = None
+    if info.get("coverage"):
+        p = docker_run(info["toolchain"], COVERAGE_SCRIPT,
+                       mounts=[(REPO, "/src", "ro"),
+                               (a.work / "build", "/build", "ro"),
+                               (a.results, "/results", "rw")],
+                       env=[f"ROCM={a.rocm}"], check=False,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True)
+        if p.returncode == 0:
+            total = (cov_dir / "host.txt").read_text().splitlines()[-1].split()
+            host = {"regions": total[3], "functions": total[6],
+                    "lines": total[9]}
+        else:
+            host_error = (p.stdout.strip().splitlines() or ["no output"])[-1]
+            failures.append(f"host coverage failed: {host_error}")
+    lines = None
+    if not info.get("coverage"):
+        lines_why = "not measured: build with `--coverage`"
+    elif not setup["pc_coverage"]:
+        lines_why = ("not measured: the rocjitsu image has no pc-coverage "
+                     "plugin")
+    else:
+        lines, lines_why = gpu_line_coverage(a, info, runs)
+        if lines is None:
+            failures.append(f"GPU line coverage {lines_why}")
+
+    md = ["# rocm-xio micro tests", ""]
+    md += ["| tier | " + " | ".join(STATUSES) + " |",
+           "|---|" + "---|" * len(STATUSES)]
+    for tier, st in res["summary"]["tiers"].items():
+        md.append(f"| {tier} | " + " | ".join(
+            str(st.get(s, 0)) for s in STATUSES) + " |")
+    md += ["", f"Wall clock: {res['summary']['seconds']} s.", ""]
+    if res["summary"]["problems"] or failures:
+        md += [f"- {p}" for p in res["summary"]["problems"] + failures]
+        md.append("")
+
+    md += ["## GPU kernel coverage", ""]
+    if "local" not in setup["tiers"]:
+        md += ["Not measured: it comes from rocjitsu's instruction-mix "
+               "plugin in the local tier, which this run did not have.", ""]
+    else:
+        md += ["From rocjitsu's instruction-mix plugin in the local tier: a "
+               "kernel counts as covered when at least one dispatch of it "
+               "ran to completion on the first of the two GPUs, the one "
+               "rocjitsu's plugins observe.", "",
+               "| binary | kernels | ran | dispatches | wave instructions | "
+               "ISA mnemonics | race findings |",
+               "|---|---|---|---|---|---|---|"]
+        k_def = k_ran = 0
+        for b, g in gpu.items():
+            k_def += len(g["defined"])
+            k_ran += len(g["ran"])
+            md.append(f"| {b} | {len(g['defined'])} | {len(g['ran'])} | "
+                      f"{g['dispatches']} | {g['wave_instructions']} | "
+                      f"{g['mnemonics']} | {len(g['race_findings'])} |")
+        pct = 100.0 * k_ran / k_def if k_def else 0.0
+        md += ["", f"Kernels run: {k_ran} of {k_def} ({pct:.0f}%).", ""]
+        for b, g in gpu.items():
+            if g["never_ran"]:
+                md += [f"Never run in the local tier, {b}: " +
+                       ", ".join(f"`{k}`" for k in g["never_ran"]), ""]
+            if g["race_findings"]:
+                md += [f"Race detector, {b}:", "", "```"] + \
+                    g["race_findings"][:20] + ["```", ""]
+
+    md += ["## GPU line coverage", ""]
+    if lines:
+        md += ["Source lines of device code that ran, from rocjitsu's "
+               "pc-coverage plugin in "
+               + " and ".join(f"the {t} tier" for t in setup["tiers"])
+               + ". A line counts when a kernel's line table has a row for "
+               "it, and is covered when an instruction of that row ran.", "",
+               "| file | lines | covered | % |", "|---|---|---|---|"]
+        for path, f in sorted(lines["files"].items()):
+            md.append(f"| `{path.removeprefix('/src/')}` | {f['lines']} | "
+                      f"{f['hit']} | {100.0 * f['hit'] / f['lines']:.1f} |")
+        pct = 100.0 * lines["lines_hit"] / lines["lines"] \
+            if lines["lines"] else 0.0
+        md += ["", f"Total: {lines['lines_hit']} of {lines['lines']} lines "
+               f"({pct:.1f}%). lcov: `coverage/gpu.lcov`; by kernel and by "
+               "log: `coverage/gpu.json`.", ""]
+        if lines["problems"]:
+            md += ["Not attributed:", ""] + \
+                [f"- {p}" for p in lines["problems"][:20]] + [""]
+    else:
+        md += [lines_why[0].upper() + lines_why[1:] + ".", ""]
+
+    md += ["## Host code coverage", ""]
+    if host:
+        md += [f"Lines {host['lines']}, functions {host['functions']}, "
+               f"regions {host['regions']} of `src/` and `tests/micro/` "
+               "as compiled into the test binaries (llvm-cov, both tiers "
+               "merged). Per-file table: `coverage/host.txt`; HTML: "
+               "`coverage/html/index.html`; lcov: `coverage/host.lcov`.", ""]
+    elif host_error:
+        md += [f"Failed: {host_error}.", ""]
+    else:
+        md += ["Not measured: build with `--coverage`.", ""]
+
+    known = sorted({(c["name"], c["detail"]) for r in runs
+                    for c in r["cases"] if c["status"] in ("known", "xfail")})
+    if known:
+        md += ["## Known issues not counted as failures", ""]
+        by_reason = {}
+        for name, reason in known:
+            by_reason.setdefault(reason.replace("excluded: ", ""),
+                                 []).append(name)
+        for reason, names in by_reason.items():
+            md += [f"- {len(names)} cases: {reason}"]
+        md.append("")
+    (a.results / "report.md").write_text("\n".join(md))
+    (a.results / "report.json").write_text(json.dumps(
+        {"summary": res["summary"], "gpu": gpu, "gpu_lines": lines,
+         "host": host, "failures": failures}, indent=1))
+    print("\n".join(md))
+    for failure in failures:
+        say(f"report: {failure}")
+    if a.fail_on_race and any(g["race_findings"] for g in gpu.values()):
+        say("report: the race detector reported findings")
+        return False
+    return not failures
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="xio-micro", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("step", choices=["base", "build", "image", "run",
+                                    "report", "all", "clean"])
+    p.add_argument("--work", type=Path, default=REPO / "build-micro",
+                   help="where everything is written (default: build-micro)")
+    p.add_argument("--guest-image", default=os.environ.get("XMT_GUEST_IMAGE"),
+                   help="Docker image of a guest root file system: the "
+                        "kernel and modules come from it, and it is the "
+                        "default toolchain")
+    p.add_argument("--toolchain", default=os.environ.get("XMT_TOOLCHAIN"),
+                   help="Docker image to compile in (default: the guest "
+                        "image)")
+    p.add_argument("--rocm", default="/opt/rocm",
+                   help="the ROCm tree in the toolchain image")
+    p.add_argument("--arch", default="gfx1250")
+    p.add_argument("--kernel", help="kernel release in the guest image; "
+                                    "needed when it has several")
+    p.add_argument("--modules", default="amdgpu",
+                   help="modules to load in the guest, with their "
+                        "dependencies")
+    p.add_argument("--coverage", action="store_true",
+                   help="instrument host code for llvm-cov, and give device "
+                        "code a line table for GPU line coverage")
+    p.add_argument("--force", action="store_true",
+                   help="rebuild what a step finds already made")
+    for name, ref in IMAGES.items():
+        p.add_argument(f"--{name}-image", default=os.environ.get(
+            f"XMT_{name.upper()}_IMAGE", ref), help=f"default: {ref}")
+    g = p.add_argument_group("run")
+    g.add_argument("--tier", choices=["local", "vm", "all"], default="all")
+    g.add_argument("--only", help="binaries to run, comma-separated globs")
+    g.add_argument("--filter", help="cases to run, a glob on the case name")
+    g.add_argument("--known-issues", default=str(HERE / "known-issues.txt"),
+                   help="the known-issues file, or 'none'")
+    g.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 2),
+                   help="binaries and VMs run at once")
+    g.add_argument("--no-shard", dest="shard", action="store_false",
+                   help="one VM for every binary, not a VM per binary")
+    g.add_argument("--repeat", type=int, default=1,
+                   help="run everything this many times, to find flakes")
+    g.add_argument("--no-shim", dest="shim", action="store_false",
+                   help="start the device servers of a VM without the "
+                        "posted-write shim (tests/micro/shim/posted.c)")
+    g.add_argument("--retries", type=int, default=2,
+                   help="boot a VM again this many times when the "
+                        "vfio-user socket race wedged it")
+    g.add_argument("--max-reboots", type=int, default=1,
+                   help="fail the run when one shard was booted again "
+                        "more often than this")
+    g.add_argument("--timeout", type=int, default=300,
+                   help="seconds one binary may run")
+    g.add_argument("--case-timeout", type=int, default=20,
+                   help="seconds one case may run")
+    g.add_argument("--vm-timeout", type=int, default=900,
+                   help="seconds one VM may run")
+    g.add_argument("--memory", type=int, default=2048, help="guest MiB")
+    g.add_argument("--cpus", type=int, default=2, help="guest vCPUs")
+    g.add_argument("--fail-on-race", action="store_true",
+                   help="report: fail when the race detector found something")
+    a = p.parse_args()
+    a.work = a.work.resolve()
+    a.results = a.work / "results"
+    a.images = {n: getattr(a, f"{n}_image") for n in IMAGES}
+
+    ok = True
+    steps = ["base", "build", "image", "run", "report"] \
+        if a.step == "all" else [a.step]
+    for step in steps:
+        if step == "base":
+            step_base(a)
+        elif step == "build":
+            step_build(a)
+        elif step == "image":
+            step_image(a)
+        elif step == "run":
+            ok = step_run(a) and ok
+        elif step == "report":
+            ok = step_report(a) and ok
+        elif step == "clean":
+            step_clean(a)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, on_signal)
+    try:
+        main()
+    except subprocess.CalledProcessError as err:
+        die(f"exit status {err.returncode} from: "
+            + " ".join(str(c) for c in err.cmd)[:400])
+    except Stopped as stop:
+        # A container outlives the docker client that started it.
+        kill_my_containers()
+        say(f"stopped by signal {stop.args[0]}")
+        sys.exit(128 + stop.args[0])
