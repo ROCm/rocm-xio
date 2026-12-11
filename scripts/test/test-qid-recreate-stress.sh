@@ -51,7 +51,8 @@
 #   ROCXIO_NVME_BDEV     block device,    default <ctrl>n1
 #   STRESS_ITERS         iterations,      default 5
 #   STRESS_CPU           pin CPU,         default 7 (-> QID 8, 8 vCPU)
-#   STRESS_QID           NVMe I/O QID,    default CPU+1
+#   STRESS_QID           NVMe I/O QID,    default the drive's poll queue
+#                        if it has one, else CPU+1
 #   STRESS_HALF_WRAPS    odd # of half-ring-wraps for pre-wrap, default 3
 #   QUEUE_LENGTH         NVMe SQ/CQ depth, default 1024
 #   POST_HAMMER_MB       MiB to move in the post-create hammer, default
@@ -75,7 +76,7 @@ _ctrl_real="$(readlink -f "$NVME_CTRL" | sed 's/n[0-9]*$//')"
 NVME_BDEV="${ROCXIO_NVME_BDEV:-${_ctrl_real}n1}"
 ITERS="${STRESS_ITERS:-5}"
 CPU="${STRESS_CPU:-7}"
-QID="${STRESS_QID:-$((CPU + 1))}"
+QID="${STRESS_QID:-$(default_stress_qid "$_ctrl_real" "$NVME_BDEV" "$CPU")}"
 HALF_WRAPS="${STRESS_HALF_WRAPS:-3}"
 QUEUE_LENGTH="${QUEUE_LENGTH:-1024}"
 POST_HAMMER_MB="${POST_HAMMER_MB:-256}"

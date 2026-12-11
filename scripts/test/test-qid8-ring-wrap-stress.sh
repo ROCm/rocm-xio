@@ -60,7 +60,8 @@
 #   ROCXIO_NVME_BDEV     block device,    default <ctrl>n1
 #   STRESS_ITERS         iterations,      default 5
 #   STRESS_CPU           pin CPU,         default 7 (-> QID 8, 8 vCPU)
-#   STRESS_QID           NVMe I/O QID,    default CPU+1
+#   STRESS_QID           NVMe I/O QID,    default the drive's poll queue
+#                        if it has one, else CPU+1
 #   STRESS_HALF_WRAPS    odd # of half-ring-wraps for pre-wrap, default 3
 #   STRESS_USE_XIO_TESTER 1 = drive wedge via xio-tester (needs GPU),
 #                        default 0 (GPU-free admin-passthru + debug ioctl)
@@ -79,7 +80,9 @@ _ctrl_real="$(readlink -f "$NVME_CTRL" | sed 's/n[0-9]*$//')"
 NVME_BDEV="${ROCXIO_NVME_BDEV:-${_ctrl_real}n1}"
 ITERS="${STRESS_ITERS:-5}"
 CPU="${STRESS_CPU:-7}"
-QID="${STRESS_QID:-$((CPU + 1))}"
+# shellcheck source=lib-qid-stress.sh
+. "$(dirname "$0")/lib-qid-stress.sh"
+QID="${STRESS_QID:-$(default_stress_qid "$_ctrl_real" "$NVME_BDEV" "$CPU")}"
 HALF_WRAPS="${STRESS_HALF_WRAPS:-3}"
 USE_XIO="${STRESS_USE_XIO_TESTER:-0}"
 FIRST_IO_TIMEOUT_S="${FIRST_IO_TIMEOUT_S:-8}"
