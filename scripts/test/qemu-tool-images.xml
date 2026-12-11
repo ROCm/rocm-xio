@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+
+  SPDX-License-Identifier: MIT
+
+  qemu-tool fleet overlay pinning the container images rocm-xio's VM tests
+  run against. Layer it on the xio flavor, under qemu-tool-peer-mmio.xml:
+
+    qemu-tool gen-compose (xml xio.xml, xml THIS file,
+                           xml qemu-tool-peer-mmio.xml)
+
+  Every ref is a dated <date>.g<ci-commit> tag from the CI images publish.
+  Bump them together, never to :latest. The QEMU is the -peer-mmio
+  variant: QEMU's vfio-user-pci with x-peer-mmio, which replaces the
+  pci-mmio-bridge. The SPDK is upstream SPDK with the target-side NVMe-KV
+  series, so a plain namespace add serves KV.
+-->
+<fleet xmlns="http://qemu-tool/fleet/1.0">
+  <qemu-ref>docker.io/sbates130272/batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio:20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c</qemu-ref>
+  <rocjitsu-ref>docker.io/sbates130272/batesste-ci-images-ubuntu-rocm-rocjitsu:20261209.gf1eefd7-rocjitsu.c1beef0</rocjitsu-ref>
+  <ernic-ref>docker.io/sbates130272/batesste-ci-images-ubuntu-rocm-ernic:20261209.gf1eefd7-ernic.2bf1d19-vfu.9d0916c</ernic-ref>
+  <spdk-image>docker.io/sbates130272/batesste-ci-images-ubuntu-spdk-libvfio-user:20261209.gf1eefd7-spdk.5e718ba</spdk-image>
+</fleet>

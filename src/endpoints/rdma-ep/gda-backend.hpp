@@ -184,6 +184,13 @@ public:
 #endif
 
   /**
+   * @brief CPU-side ibverbs RDMA WRITE loopback for rocjitsu emulated GPU.
+   * Only available when GDA_IONIC is enabled (requires libibverbs-dev).
+   * Uses ibv_post_send + ibv_poll_cq without any GPU kernel involvement.
+   */
+  int cpu_loopback_smoke_test(int iterations, int transfer_size);
+
+  /**
    * @brief Connect the QP to a remote peer in non-loopback mode.
    * @param remote Remote peer connection information.
    * @return 0 on success, -1 on failure.

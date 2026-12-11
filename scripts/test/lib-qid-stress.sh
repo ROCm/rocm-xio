@@ -15,6 +15,23 @@ resolve_bdf() {
     printf "0x%02x%02x" "$bus" "$devfn"
 }
 
+# default_stress_qid <ctrl-node> <bdev> <cpu>  -> echoes the QID to delete
+# Deleting a queue the kernel submits on hangs the next I/O from that
+# queue's CPU until the NVMe timeout resets the controller. A poll queue
+# (nvme.poll_queues) is the drive's last queue and ordinary I/O never
+# uses it, so prefer it; without one, fall back to CPU+1.
+default_stress_qid() {
+    local ctrl_name qcount
+    ctrl_name="$(basename "$1")"
+    qcount="$(cat "/sys/class/nvme/$ctrl_name/queue_count" 2>/dev/null || echo 0)"
+    if [ "$(cat "/sys/block/$(basename "$2")/queue/io_poll" 2>/dev/null)" = 1 ] \
+        && [ "$qcount" -gt 1 ]; then
+        echo $(( qcount - 1 ))
+    else
+        echo $(( $3 + 1 ))
+    fi
+}
+
 # lba_size <bdev> -> echoes bytes (default 512)
 lba_size() {
     local lbads

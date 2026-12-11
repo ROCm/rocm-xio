@@ -74,4 +74,31 @@ __host__ __device__ inline void updateTimingStats(
 #endif
 }
 
+/**
+ * @brief Fold timing samples into stats that have exactly one writer.
+ *
+ * For stats only one thread of one kernel ever updates, such as nvme-ep's
+ * per-queue stats, which the completion-polling thread owns. Plain loads and
+ * stores: no atomic is needed, and none is issued.
+ *
+ * @param stats Timing stats to update; nullptr is ignored.
+ * @param count Number of samples being folded in.
+ * @param sum Sum of those samples.
+ * @param minSample Smallest of those samples.
+ * @param maxSample Largest of those samples.
+ */
+__host__ __device__ inline void foldTimingStatsSingleWriter(
+  xio::XioTimingStats* stats, unsigned long long int count,
+  unsigned long long int sum, unsigned long long int minSample,
+  unsigned long long int maxSample) {
+  if (stats == nullptr || count == 0)
+    return;
+  stats->count = stats->count + count;
+  stats->sumDuration = stats->sumDuration + sum;
+  if (minSample < stats->minDuration)
+    stats->minDuration = minSample;
+  if (maxSample > stats->maxDuration)
+    stats->maxDuration = maxSample;
+}
+
 #endif // XIO_TIMING_H

@@ -920,6 +920,215 @@ static __u64 mmio_bridge_shadow_size = 0;
 static DEFINE_MUTEX(mmio_bridge_lock);
 
 /*
+ * In-kernel NVMe doorbell relay.
+ *
+ * Replaces the QEMU pci-mmio-bridge for rocjitsu emulated GPUs.  The GPU
+ * kernel writes ring commands to a hipHostMalloc buffer (guest RAM).  QEMU
+ * polls at 1ms intervals but rocjitsu's deferred store model means commands
+ * only reach the memfd after the background flush thread runs (3-30s).
+ *
+ * The relay runs as a kernel thread inside the guest.  It maps the ring
+ * buffer GPA (same guest RAM) and an NVMe BAR0 via ioremap, then polls
+ * producer_idx at ~100µs intervals.  When a CMD_WRITE command appears it
+ * executes writel() to the BAR0 directly — no QEMU round-trip needed.
+ */
+#include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/kthread.h>
+
+/* pci_mmio_bridge_ring_meta + pci_mmio_bridge_command layout (from xio.h) */
+struct kmod_ring_meta {
+  __u32 producer_idx;
+  __u32 consumer_idx;
+  __u32 queue_depth;
+  __u32 reserved;
+};
+
+struct kmod_ring_cmd {
+  __u16 target_bdf;
+  __u8 target_bar;
+  __u8 reserved1;
+  __u32 offset;
+  __u64 value;
+  __u8 command; /* 1=WRITE */
+  __u8 size;
+  __u8 status; /* 0=PENDING 1=COMPLETE */
+  __u8 reserved2;
+  __u32 sequence;
+} __packed;
+
+#define RELAY_POLL_US 100 /* poll interval microseconds */
+#define RELAY_RING_CMD_WRITE 1
+
+struct nvme_relay_state {
+  struct task_struct* thread;
+  void __iomem* bar0;  /* ioremap of NVMe BAR0 */
+  volatile void* ring; /* memremap of ring GPA */
+  __u32 queue_depth;
+  __u32 head; /* consumer index */
+  bool active;
+};
+
+static struct nvme_relay_state relay_state;
+static DEFINE_MUTEX(relay_lock);
+
+static int nvme_relay_thread(void* data) {
+  struct nvme_relay_state* rs = &relay_state;
+
+  pr_info("rocm-xio: NVMe relay thread started\n");
+
+  while (!kthread_should_stop()) {
+    const struct kmod_ring_meta* meta = (const struct kmod_ring_meta*)rs->ring;
+    __u32 producer = READ_ONCE(meta->producer_idx);
+
+    while (rs->head != producer) {
+      __u32 slot = rs->head % rs->queue_depth;
+      volatile struct kmod_ring_cmd* cmd =
+        (volatile struct kmod_ring_cmd*)((char*)rs->ring +
+                                         sizeof(struct kmod_ring_meta) +
+                                         slot * sizeof(struct kmod_ring_cmd));
+
+      /* Wait for PENDING status */
+      if (READ_ONCE(cmd->status) != 0) {
+        rs->head++;
+        continue;
+      }
+      if (READ_ONCE(cmd->command) != RELAY_RING_CMD_WRITE) {
+        WRITE_ONCE(cmd->status, 2); /* ERROR */
+        rs->head++;
+        continue;
+      }
+
+      /* Execute MMIO write to NVMe BAR0 */
+      u32 off = READ_ONCE(cmd->offset);
+      u64 val = READ_ONCE(cmd->value);
+      u8 sz = READ_ONCE(cmd->size);
+      if (sz == 4)
+        writel((u32)val, rs->bar0 + off);
+      else if (sz == 8)
+        writeq(val, rs->bar0 + off);
+
+      WRITE_ONCE(cmd->status, 1); /* COMPLETE */
+      rs->head++;
+
+      /* Re-read producer for next iteration */
+      producer = READ_ONCE(meta->producer_idx);
+    }
+
+    usleep_range(RELAY_POLL_US, RELAY_POLL_US * 2);
+  }
+
+  pr_info("rocm-xio: NVMe relay thread stopped\n");
+  return 0;
+}
+
+static int setup_nvme_relay(const struct rocm_xio_nvme_relay_req* req) {
+  struct nvme_relay_state* rs = &relay_state;
+  struct pci_dev* nvme_dev = NULL;
+  void __iomem* bar0 = NULL;
+  void* ring = NULL;
+  __u8 bus, devfn;
+  int ret = 0;
+
+  mutex_lock(&relay_lock);
+  if (rs->active) {
+    pr_warn("rocm-xio: relay already active; tear down first\n");
+    ret = -EBUSY;
+    goto out;
+  }
+
+  /* Map the ring buffer GPA → kernel virtual address */
+  ring = memremap(req->ring_gpa, 4096, MEMREMAP_WB);
+  if (!ring) {
+    pr_err("rocm-xio: memremap ring GPA 0x%llx failed\n", req->ring_gpa);
+    ret = -ENOMEM;
+    goto out;
+  }
+
+  /* Find the NVMe PCI device by BDF */
+  bus = (req->nvme_bdf >> 8) & 0xFF;
+  devfn = PCI_DEVFN((req->nvme_bdf >> 3) & 0x1F, req->nvme_bdf & 0x7);
+  nvme_dev = pci_get_domain_bus_and_slot((req->nvme_bdf >> 16) & 0xFFFF, bus,
+                                         devfn);
+  if (!nvme_dev) {
+    pr_err("rocm-xio: NVMe device %04x not found\n", req->nvme_bdf);
+    ret = -ENODEV;
+    goto out_unmap_ring;
+  }
+
+  /* Map NVMe BAR0 */
+  bar0 = pci_iomap(nvme_dev, 0, 0);
+  if (!bar0) {
+    pr_err("rocm-xio: pci_iomap BAR0 failed\n");
+    ret = -ENOMEM;
+    goto out_put_dev;
+  }
+  pci_dev_put(nvme_dev);
+
+  /* Read queue_depth from ring metadata */
+  const struct kmod_ring_meta* meta = (const struct kmod_ring_meta*)ring;
+  __u32 qdepth = READ_ONCE(meta->queue_depth);
+  if (qdepth == 0) {
+    /* Default: (4096 - 16) / 24 = 340 */
+    qdepth = (4096 - sizeof(struct kmod_ring_meta)) /
+             sizeof(struct kmod_ring_cmd);
+  }
+
+  rs->bar0 = bar0;
+  rs->ring = ring;
+  rs->queue_depth = qdepth;
+  rs->head = 0;
+  rs->active = true;
+
+  rs->thread = kthread_run(nvme_relay_thread, rs, "rocm-xio-relay");
+  if (IS_ERR(rs->thread)) {
+    ret = PTR_ERR(rs->thread);
+    rs->thread = NULL;
+    rs->active = false;
+    pci_iounmap(nvme_dev, bar0);
+    goto out_unmap_ring;
+  }
+
+  pr_info(
+    "rocm-xio: NVMe relay started ring_gpa=0x%llx nvme_bdf=0x%04x qdepth=%u\n",
+    req->ring_gpa, req->nvme_bdf, qdepth);
+  goto out;
+
+out_put_dev:
+  pci_dev_put(nvme_dev);
+out_unmap_ring:
+  memunmap(ring);
+out:
+  mutex_unlock(&relay_lock);
+  return ret;
+}
+
+static void teardown_nvme_relay(void) {
+  struct nvme_relay_state* rs = &relay_state;
+
+  mutex_lock(&relay_lock);
+  if (!rs->active) {
+    mutex_unlock(&relay_lock);
+    return;
+  }
+  rs->active = false;
+  if (rs->thread) {
+    kthread_stop(rs->thread);
+    rs->thread = NULL;
+  }
+  if (rs->bar0) {
+    iounmap(rs->bar0);
+    rs->bar0 = NULL;
+  }
+  if (rs->ring) {
+    memunmap((void*)rs->ring);
+    rs->ring = NULL;
+  }
+  mutex_unlock(&relay_lock);
+  pr_info("rocm-xio: NVMe relay stopped\n");
+}
+
+/*
  * DMA-BUF attach ops for P2P support.
  * We pin the buffer, so move_notify should never be called.
  */
@@ -930,7 +1139,13 @@ static void rocm_xio_move_notify(struct dma_buf_attachment* attach) {
 
 static const struct dma_buf_attach_ops rocm_xio_attach_ops = {
   .allow_peer2peer = true,
+/* Linux 7.1 renamed .move_notify to .invalidate_mappings (commit ef246da8e63c).
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+  .invalidate_mappings = rocm_xio_move_notify,
+#else
   .move_notify = rocm_xio_move_notify,
+#endif
 };
 
 /*
@@ -2023,6 +2238,116 @@ static long rocm_xio_ioctl(struct file* file, unsigned int cmd,
       return 0;
     }
 
+    case ROCM_XIO_GET_BUFFER_PAGES: {
+      /* Return per-page DMA addresses of a registered VRAM buffer by walking
+       * its kept-alive P2PDMA scatter-gather mapping. This lets userspace build
+       * a (chained) PRP list describing a physically non-contiguous VRAM
+       * allocation, rather than assuming one contiguous run from phys_addr. */
+      struct rocm_xio_get_buffer_pages_req req;
+      struct vram_buffer_entry* entry;
+      struct sg_table* sgt = NULL;
+      struct scatterlist* sg;
+      __u64 __user* uaddrs;
+      __u32 page_size, count = 0;
+      bool found = false;
+      int i;
+
+      if (copy_from_user(&req, (void __user*)arg, sizeof(req)))
+        return -EFAULT;
+
+      page_size = req.page_size ? req.page_size : 4096;
+      uaddrs = (__u64 __user*)(uintptr_t)req.page_addrs;
+      if (!uaddrs || req.max_pages == 0)
+        return -EINVAL;
+
+      /* Locate the buffer; copy its sg_table pointer under the lock. The
+       * mapping stays alive until UNREGISTER_BUFFER, so it is safe to walk
+       * after dropping the lock for this serial (single bring-up) use. */
+      spin_lock(&vram_buffers_lock);
+      list_for_each_entry(entry, &vram_buffers, list) {
+        if (entry->virt_addr == req.virt_addr) {
+          found = true;
+          sgt = entry->sgt;
+          break;
+        }
+      }
+      spin_unlock(&vram_buffers_lock);
+
+      if (!found)
+        return -ENOENT;
+      if (!sgt) /* emulated buffers have no P2PDMA sg_table */
+        return -EOPNOTSUPP;
+
+      /*
+       * Emit exactly one DMA address per logical @page_size page of the
+       * transfer, walking the sg segments as a single concatenated byte
+       * stream. The registered buffer's sg mapping may cover MORE bytes than
+       * the caller's transfer (the VRAM allocation is rounded up), and a
+       * naive per-segment walk both over-counts and rounds each segment up
+       * independently (so Sum(ceil(seg_len/ps)) can exceed
+       * ceil(total/ps)). We therefore stop once @max_pages logical pages
+       * have been produced, and we guard against a logical page that would
+       * straddle two physically-discontiguous segments (only possible when a
+       * non-final segment's length is not a multiple of @page_size): such a
+       * page is not representable by a single PRP entry, so we report rather
+       * than silently mis-address.
+       */
+      {
+        unsigned int carry = 0; /* leftover bytes consumed from prev segment */
+
+        for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+          dma_addr_t seg = sg_dma_address(sg);
+          unsigned int seg_len = sg_dma_len(sg);
+          unsigned int off = 0;
+
+          if (count >= req.max_pages)
+            break;
+
+          /*
+           * A previous segment ended mid-page. A full PRP page must be a
+           * single contiguous 4096-region, so this is only valid if the
+           * previous segment ended exactly on a page boundary (carry == 0).
+           */
+          if (carry != 0) {
+            pr_err("rocm-axiio: GET_BUFFER_PAGES: segment %d not "
+                   "page-aligned (carry=%u); page straddles discontiguous "
+                   "VRAM segments\n",
+                   i, carry);
+            return -EINVAL;
+          }
+
+          for (off = 0; off + page_size <= seg_len; off += page_size) {
+            __u64 pa = (__u64)seg + off;
+
+            if (count >= req.max_pages)
+              break;
+            if (put_user(pa, &uaddrs[count]))
+              return -EFAULT;
+            count++;
+          }
+
+          /* Track a trailing partial page for the straddle guard above. */
+          carry = seg_len - off;
+        }
+      }
+
+      if (count < req.max_pages) {
+        pr_err("rocm-axiio: GET_BUFFER_PAGES: only %u of %u pages "
+               "available\n",
+               count, req.max_pages);
+        return -E2BIG;
+      }
+
+      req.num_pages = count;
+      if (copy_to_user((void __user*)arg, &req, sizeof(req)))
+        return -EFAULT;
+
+      pr_info("rocm-axiio: GET_BUFFER_PAGES: virt=0x%llx -> %u pages "
+              "(nents=%u)\n",
+              (unsigned long long)req.virt_addr, count, sgt->nents);
+      return 0;
+    }
+
     case ROCM_XIO_UNREGISTER_BUFFER: {
       struct rocm_xio_unregister_buffer_req req;
       struct vram_buffer_entry *entry, *tmp;
@@ -2501,6 +2826,17 @@ static long rocm_xio_ioctl(struct file* file, unsigned int cmd,
 
       return 0;
     }
+
+    case ROCM_XIO_SETUP_NVME_RELAY: {
+      struct rocm_xio_nvme_relay_req req;
+      if (copy_from_user(&req, (void __user*)arg, sizeof(req)))
+        return -EFAULT;
+      return setup_nvme_relay(&req);
+    }
+
+    case ROCM_XIO_TEARDOWN_NVME_RELAY:
+      teardown_nvme_relay();
+      return 0;
 
     default:
       return -ENOTTY;
@@ -3126,6 +3462,9 @@ static int __init rocm_xio_init(void) {
 static void __exit rocm_xio_exit(void) {
   struct queue_addr_entry *qentry, *qtmp;
   struct vram_buffer_entry *entry, *tmp;
+
+  /* Stop NVMe relay thread if active */
+  teardown_nvme_relay();
 
   /* Unregister kprobe */
   if (inject_enabled) {

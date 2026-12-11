@@ -31,10 +31,9 @@
 set -euo pipefail
 
 XIO_SPDK_REF="${XIO_SPDK_REF:-v26.09}"
-# main's device code does not yet link for gfx1250, the emulated GPU of a
-# qemu-tool guest: its s_waitcnt uses are not selectable for GFX12 by the
-# ROCm 10 compiler. The cpu engine does not run device code, so compile
-# it for an architecture that links.
+# The cpu engine runs no device code, so the default architecture only
+# has to compile. Set XIO_HIP_ARCH to the guest's GPU, gfx1250 in a
+# qemu-tool guest, with XIO_SPDK_TEST_GPU=1.
 XIO_HIP_ARCH="${XIO_HIP_ARCH:-gfx942}"
 XIO_SPDK_TEST_GPU="${XIO_SPDK_TEST_GPU:-0}"
 XIO_SPDK_KEEP="${XIO_SPDK_KEEP:-0}"

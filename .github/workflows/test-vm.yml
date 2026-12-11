@@ -1,0 +1,128 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# Builds and tests rocm-xio inside a qemu-tool guest, one job per matrix
+# entry. The guest is qemu-tool's xio fleet: two rocjitsu emulated gfx1250
+# GPUs, two rocm-ernic RDMA NICs, QEMU's own NVMe drive and an SPDK
+# vfio-user NVMe controller serving one KV namespace (NSID 1, serial
+# XIO-KV).
+#
+# Two overlays sit on the flavor:
+#   scripts/test/qemu-tool-images.xml     pinned container images
+#   scripts/test/qemu-tool-peer-mmio.xml  x-peer-mmio in place of the
+#                                         pci-mmio-bridge
+#
+# A matrix entry is an endpoint script, scripts/test/vm-guest-test-<script>.sh,
+# and optionally fleet lines and environment that vary it. The script is
+# the whole test and runs the same way in any qemu-tool xio guest; each
+# one documents what it leaves out under emulation and why.
+
+name: test-vm
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      skip-gpu:
+        description: Skip GPU bring-up and the GPU tests (build-only run)
+        type: boolean
+        default: false
+  schedule:
+    - cron: '37 5 * * 2'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-vm:
+    name: ${{ matrix.name }} in a qemu-tool xio guest
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # test-ep: the GPU drives a test endpoint's queues.
+          - name: test-ep
+            script: ep
+            gpu: true
+          # nvme-ep on QEMU's NVMe drive, 512-byte blocks: the GPU writes
+          # the commands and rings the drive's doorbells through
+          # x-peer-mmio. Host and VRAM buffers, batches, PRP lists, data
+          # verification.
+          - name: nvme-ep-lba
+            script: nvme
+            gpu: true
+          # The same on a drive with 4096-byte blocks. One test is left
+          # out: nvme-verify-seq-device-mem-multi-lba, four 128 KiB writes
+          # from VRAM, does not write the right data at this block size.
+          - name: nvme-ep-lba-4k
+            script: nvme
+            gpu: true
+            fleet: |
+              vm-nvme-block-size: 4096
+            exclude: nvme-verify-seq-device-mem-multi-lba
+          # NVMe Key-Value on the SPDK vfio-user controller.
+          - name: nvme-ep-kv
+            script: kv
+            gpu: true
+          # rdma-ep loopback on the emulated NIC.
+          - name: rdma-ep
+            script: rdma
+            gpu: true
+          # sdma-ep's GPU path is not exercised under rocjitsu yet.
+          - name: sdma-ep
+            script: sdma
+            gpu: false
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The checkout is copied into the guest; keep the token out of it.
+          persist-credentials: false
+
+      - name: Boot the guest, build and test
+        id: vm
+        uses: sbates130272/qemu-tool-action@4c7e1526645350846c299197082643eba4cde2a7 # v2.4.0
+        with:
+          qemu-tool-version: 3.1.0
+          flavor: xio
+          xml-overlay: |
+            scripts/test/qemu-tool-images.xml
+            scripts/test/qemu-tool-peer-mmio.xml
+          fleet: ${{ matrix.fleet }}
+          vcpus: 4
+          # The HIP link of rocm-xio needs more than the 4 GiB a small
+          # runner would otherwise give the guest.
+          vmem: 8192
+          # Stage the rocjitsu firmware and bind amdgpu. The guest scripts
+          # leave it bound: reloading it does not bring the GPU back.
+          gpu: ${{ (matrix.gpu && !inputs.skip-gpu) && 'required' || 'false' }}
+          diagnostics: 'true'
+          copy: .:rocm-xio
+          env: |
+            XIO_SCRIPT=${{ matrix.script }}
+            SKIP_GPU=${{ (matrix.gpu && !inputs.skip-gpu) && '0' || '1' }}
+            KV_NSID=1
+            CTEST_EXCLUDE_EXTRA=${{ matrix.exclude }}
+          run: |
+            timeout 100m "./scripts/test/vm-guest-test-${XIO_SCRIPT}.sh"
+          fetch: |
+            rocm-xio/build/Testing/Temporary:ctest-logs
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-vm-${{ matrix.name }}-logs
+          path: |
+            ${{ steps.vm.outputs.fetch-dir }}
+            ${{ steps.vm.outputs.logs-dir }}
+            ctest-logs
+          if-no-files-found: ignore

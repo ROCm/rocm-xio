@@ -230,7 +230,8 @@ Set ``XIO_SPDK_DIR`` to reuse an SPDK tree that is already built, and
 ``XIO_SPDK_TEST_GPU=1`` to add the ``gpu`` engine on a fleet whose QEMU
 and GPU server let a GPU kernel's doorbell write reach the NVMe drive.
 ``scripts/test/qemu-tool-peer-mmio.xml`` is the fleet overlay that turns
-that on.
+that on, and the workflow's ``gpu`` job runs the script that way, with
+``XIO_HIP_ARCH=gfx1250`` for the guest's emulated GPU.
 
 Limitations
 ===========

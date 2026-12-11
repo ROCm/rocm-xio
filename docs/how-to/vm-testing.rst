@@ -266,6 +266,59 @@ Then run the appropriate tests for the mode:
    # NVMe endpoint
    sudo ./xio-tester nvme-ep
 
+Emulated devices in a qemu-tool guest
+=====================================
+
+The ``test-vm`` workflow needs no hardware. Each of its jobs boots a
+`qemu-tool <https://github.com/sbates130272/qemu-minimal>`_ ``xio`` guest
+on a hosted runner: two rocjitsu emulated gfx1250 GPUs, two rocm-ernic
+RDMA NICs, QEMU's own NVMe drive and an SPDK NVMe controller serving a
+Key-Value namespace. It then runs one of the
+``scripts/test/vm-guest-test-<endpoint>.sh`` scripts in the guest.
+
+==================  ==================================================
+Job                 What runs
+==================  ==================================================
+``test-ep``         ``test-ep`` with GPU-driven queues
+``nvme-ep-lba``     ``nvme-ep`` on QEMU's drive: the GPU writes the
+                    commands and rings the doorbells; host and VRAM
+                    buffers, batches, PRP lists, data verification
+``nvme-ep-lba-4k``  The same on a drive with 4096-byte blocks
+``nvme-ep-kv``      NVMe Key-Value on the SPDK controller
+``rdma-ep``         ``rdma-ep`` loopback on the emulated NIC, through
+                    CPU verbs
+``sdma-ep``         ``sdma-ep`` unit tests; no GPU
+==================  ==================================================
+
+Two fleet overlays are layered on the flavor.
+``scripts/test/qemu-tool-images.xml`` pins the container images, and
+``scripts/test/qemu-tool-peer-mmio.xml`` has QEMU announce the drive's
+registers to the GPU server, so that a GPU kernel's store to a doorbell
+reaches the drive. Each guest script lists the tests it leaves out under
+emulation, and why, beside its ``CTEST_EXCLUDE`` default.
+
+To run a job's script on a machine of your own, bring the same guest up
+with qemu-tool 3.1.0 from a qemu-minimal checkout, whose
+``qemu/stacks/xio.xml`` is the flavor. ``--xml`` replaces the flavor's
+file, so name it first:
+
+.. code-block:: bash
+
+   qemu-tool quick-start up --yes --no-metrics \
+     --xml /path/to/qemu-minimal/qemu/stacks/xio.xml \
+     --xml scripts/test/qemu-tool-images.xml \
+     --xml scripts/test/qemu-tool-peer-mmio.xml
+
+Then stage the GPU firmware and load ``amdgpu`` in the guest, which
+``qemu-tool quick-start test`` does and the workflow leaves to
+``qemu-tool-action``, copy the checkout to ``~/rocm-xio`` in the guest and
+run the script there:
+
+.. code-block:: bash
+
+   cd ~/rocm-xio
+   ./scripts/test/vm-guest-test-nvme.sh
+
 Troubleshooting
 ===============
 
