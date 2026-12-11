@@ -873,13 +873,26 @@ __host__ __device__ static inline void XioComDequeue(volatile const void* src,
                                                      void* dst) {
   static_assert(Size % sizeof(uint64_t) == 0, "Size must be a multiple of 8");
   static_assert(Size > 0 && Size <= 256, "Size out of expected range");
-  volatile const uint64_t* s = reinterpret_cast<volatile const uint64_t*>(src);
   uint64_t* d = reinterpret_cast<uint64_t*>(dst);
   constexpr uint32_t N = Size / sizeof(uint64_t);
+#ifdef __HIP_DEVICE_COMPILE__
+  /* System-scope atomic loads bypass GPU caches so the GPU kernel sees
+   * device-DMA writes (e.g. NVMe CQEs, RDMA completions written by QEMU/ERNIC
+   * to guest RAM) without needing a separate cache invalidation instruction. */
+  const uint64_t* s = reinterpret_cast<const uint64_t*>(
+    reinterpret_cast<uintptr_t>(src));
+#pragma unroll
+  for (uint32_t i = 0; i < N; i++) {
+    d[i] = __hip_atomic_load(&s[i], __ATOMIC_ACQUIRE,
+                             __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+#else
+  volatile const uint64_t* s = reinterpret_cast<volatile const uint64_t*>(src);
 #pragma unroll
   for (uint32_t i = 0; i < N; i++) {
     d[i] = s[i];
   }
+#endif
 }
 
 /**
@@ -918,6 +931,27 @@ __host__ __device__ static inline void XioComDoorbell(T* addr, T value) {
   __hip_atomic_store(addr, value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 #else
   *reinterpret_cast<volatile T*>(addr) = value;
+#endif
+}
+
+/**
+ * @brief Load a value from host-shared memory using system-scope atomics.
+ *
+ * On device code uses __hip_atomic_load with SYSTEM scope to bypass GPU
+ * caches so the GPU kernel sees writes made by the host (DMA, CPU stores).
+ * Required when GPU kernel reads memory written by QEMU DMA or the host CPU.
+ *
+ * @tparam T  Value type.
+ * @param addr  Pointer to the memory location to read.
+ * @return  The value at *addr, coherent with system memory.
+ */
+template <typename T>
+__host__ __device__ static inline T XioComLoad(const volatile T* addr) {
+#ifdef __HIP_DEVICE_COMPILE__
+  return __hip_atomic_load(const_cast<const T*>(addr), __ATOMIC_ACQUIRE,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+  return *addr;
 #endif
 }
 
@@ -1061,6 +1095,11 @@ struct pci_mmio_bridge_command {
  * @return 0 on success, negative error code on failure.
  */
 __host__ int mapMmioBridgeShadowBuffer(uint32_t bridge_bdf, void** virt_addr);
+/** @brief Allocate shadow ring from heap for rocjitsu (flat GPU aperture). */
+__host__ int allocMmioBridgeShadowBufferRocjitsu(uint32_t bridge_bdf,
+                                                 size_t size, void** virt_addr);
+/** @brief Write the override GPA to the bridge's config register. */
+__host__ int writeBridgeOverrideGpa(uint32_t bridge_bdf, uint64_t gpa);
 
 /**
  * @brief Register shadow buffer for GPU access.
@@ -1072,6 +1111,11 @@ __host__ int mapMmioBridgeShadowBuffer(uint32_t bridge_bdf, void** virt_addr);
 __host__ int registerMmioBridgeShadowBufferForGpu(void* shadow_virt,
                                                   size_t shadow_size,
                                                   void** gpu_ptr_out);
+
+/** @brief Start the in-kernel NVMe doorbell relay (bypasses QEMU bridge). */
+__host__ int startKmodNvmeRelay(uint64_t ring_gpa, uint32_t nvme_bdf);
+/** @brief Stop the in-kernel NVMe doorbell relay. */
+__host__ void stopKmodNvmeRelay(void);
 
 /**
  * @brief Map a PCI BAR for GPU access.

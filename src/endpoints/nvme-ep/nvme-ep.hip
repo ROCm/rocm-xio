@@ -13,9 +13,11 @@
 #include <errno.h>
 #include <limits.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include <fcntl.h>
 #include <linux/nvme_ioctl.h>
@@ -99,7 +101,7 @@ __host__ __device__ cqeType cqePoll(cqeType cqeLast,
                                     uint16_t* sq_head_out,
                                     const volatile bool* stopRequested) {
   // Check stop flag before entering polling loop
-  if (stopRequested != nullptr && *stopRequested) {
+  if (stopRequested != nullptr && xio::XioComLoad(stopRequested)) {
     if (sq_head_out != nullptr) {
       *sq_head_out = last_sq_head;
     }
@@ -111,7 +113,8 @@ __host__ __device__ cqeType cqePoll(cqeType cqeLast,
   while (true) {
     // Check stop flag periodically (every 100 polls to balance responsiveness
     // and overhead)
-    if (stopRequested != nullptr && poll_count % 100 == 0 && *stopRequested) {
+    if (stopRequested != nullptr && poll_count % 100 == 0 &&
+        xio::XioComLoad(stopRequested)) {
       // Stop requested - return last known CQE to exit gracefully
       if (sq_head_out != nullptr) {
         *sq_head_out = last_sq_head;
@@ -169,9 +172,40 @@ __host__ __device__ void ringDoorbell(uint16_t value,
                       : doorbellParams.doorbellOffset;
   if (doorbellParams.usePciMmioBridge &&
       doorbellParams.shadowBufferVirt != nullptr) {
+#ifdef __HIP_DEVICE_COMPILE__
+    // GPU device path (rocjitsu): GPU kernel stores don't reach the memfd
+    // that QEMU polls via address_space_read.  Post the doorbell request to
+    // the relay ring instead; the CPU relay thread drains it using CPU stores
+    // which immediately update the memfd and are visible to QEMU.
+    if (doorbellParams.relayRing != nullptr &&
+        doorbellParams.relayTail != nullptr) {
+      uint32_t tail = *doorbellParams.relayTail;
+      uint32_t slot = tail % NVME_RELAY_DEPTH;
+      volatile nvmePendingRelay* r = &doorbellParams.relayRing[slot];
+      // Wait for slot to be free (CPU relay has consumed previous entry).
+      while (r->ready != 0u) { /* spin */
+      }
+      r->offset = offset;
+      r->value = (uint32_t)value;
+      __threadfence_system();
+      r->ready = 1u;
+      __threadfence_system();
+      *doorbellParams.relayTail = tail + 1u;
+      __threadfence_system();
+      // Wait for CPU relay to acknowledge (ready goes back to 0).
+      while (r->ready != 0u) { /* spin */
+      }
+    } else {
+      genPciMmioBridgeCmd(doorbellParams.shadowBufferVirt,
+                          doorbellParams.nvmeTargetBdf, 0, offset, value,
+                          PCI_MMIO_BRIDGE_CMD_WRITE, 4);
+    }
+#else
+    // Host path: CPU store directly to ring — immediately visible to QEMU.
     genPciMmioBridgeCmd(doorbellParams.shadowBufferVirt,
                         doorbellParams.nvmeTargetBdf, 0, offset, value,
                         PCI_MMIO_BRIDGE_CMD_WRITE, 4);
+#endif
   } else {
     xio::ringDoorbell(doorbellParams.nvmeBar0Gpu, offset, value);
   }
@@ -229,6 +263,11 @@ __device__ static void driveEndpointSingle(
   const XioEndpointConfig& config, const nvmeIoParams& ioParams,
   const nvmeDoorbellParams& doorbellParams,
   const nvmeBufferParams& bufferParams) {
+  // --batch-size 0 launches one thread per SQE and still lands here: only
+  // thread 0 drives the queue.
+  if (threadIdx.x != 0)
+    return;
+
   sqeType* sqeAddr = static_cast<sqeType*>(config.submissionQueue);
   cqeType* cqeAddr = static_cast<cqeType*>(config.completionQueue);
 
@@ -339,7 +378,8 @@ __device__ static void driveEndpointSingle(
 
   unsigned ops_done = 0;
   while ((ioParams.infiniteMode || ops_done < total_ops) &&
-         (config.stopRequested == nullptr || !*config.stopRequested)) {
+         (config.stopRequested == nullptr ||
+          !xio::XioComLoad(config.stopRequested))) {
     unsigned batch_count = batch_size;
     if (!ioParams.infiniteMode && ops_done + batch_count > total_ops) {
       batch_count = total_ops - ops_done;
@@ -477,7 +517,7 @@ __device__ static void driveEndpointSingle(
       unsigned poll_count = 0;
       while (true) {
         if (config.stopRequested != nullptr && poll_count % 100 == 0 &&
-            *config.stopRequested) {
+            xio::XioComLoad(config.stopRequested)) {
           return;
         }
         cqe_new = nvme_ep::cqeRead(cqe_entry);
@@ -511,7 +551,9 @@ __device__ static void driveEndpointSingle(
       } else if (useBatchTiming && b < kMaxTimedBatch) {
         unsigned long long int endTime = wall_clock64();
         if (endTime > batchStartTimes[b]) {
-          updateTimingStats(config.timingStats, endTime - batchStartTimes[b]);
+          // This thread is the only writer of the queue's stats.
+          const unsigned long long int d = endTime - batchStartTimes[b];
+          foldTimingStatsSingleWriter(config.timingStats, 1ULL, d, d, d);
         }
       }
 
@@ -757,7 +799,7 @@ __device__ static void driveEndpointWavefront(
           // completion.  The batch epilogue already checks stopRequested, so
           // only a lane that is genuinely spinning needs to re-check here.
           if (config.stopRequested != nullptr && poll_count != 0 &&
-              poll_count % 100 == 0 && *config.stopRequested) {
+              poll_count % 100 == 0 && xio::XioComLoad(config.stopRequested)) {
             sh_stop = true;
             break;
           }
@@ -827,34 +869,740 @@ __device__ static void driveEndpointWavefront(
       if (!ioParams.infiniteMode && sh_ops_done >= total_ops) {
         sh_stop = true;
       }
-      if (config.stopRequested != nullptr && *config.stopRequested) {
+      if (config.stopRequested != nullptr &&
+          xio::XioComLoad(config.stopRequested)) {
         sh_stop = true;
       }
     }
     __syncthreads();
   }
 
+  // Thread 0 is the only writer of the queue's stats.
   if (tid == 0 && useBatchTiming && tlCount != 0) {
-    atomicAdd((unsigned long long int*)&config.timingStats->count, tlCount);
-    atomicAdd((unsigned long long int*)&config.timingStats->sumDuration, tlSum);
+    foldTimingStatsSingleWriter(config.timingStats, tlCount, tlSum, tlMin,
+                                tlMax);
+  }
+}
 
-    unsigned long long int oldMin = config.timingStats->minDuration;
-    while (tlMin < oldMin) {
-      auto* addr = (unsigned long long int*)&config.timingStats->minDuration;
-      unsigned long long int prev = atomicCAS(addr, oldMin, tlMin);
-      if (prev == oldMin)
-        break;
-      oldMin = prev;
+/**
+ * NVMe Key-Value path (Store / Retrieve), single-thread serial.
+ *
+ * Issues KV commands against one key, transferring the value through the read
+ * buffer (Retrieve, lands in GPU-accessible memory) or the write buffer
+ * (Store). Reuses the same queue / doorbell / PRP / CQ-poll machinery as the
+ * block path; only the SQE encoding differs (key in CDW2/3/14/15, key length in
+ * CDW11, value size in CDW10), and Retrieve reads the returned value length
+ * from the completion's DW0. Selected when @c ioParams.kvOpcode != 0.
+ */
+__device__ static void driveEndpointKv(const XioEndpointConfig& config,
+                                       const nvmeIoParams& ioParams,
+                                       const nvmeDoorbellParams& doorbellParams,
+                                       const nvmeBufferParams& bufferParams) {
+  // KV is a serial single-thread routine: it owns the SQ/CQ ring state in
+  // locals. If the kernel was launched with more than one thread (e.g.
+  // --batch-size > 1), only thread 0 may drive it; the rest would race on the
+  // shared queues and doorbells.
+  if (threadIdx.x != 0 || blockIdx.x != 0) {
+    return;
+  }
+
+  sqeType* sqeAddr = static_cast<sqeType*>(config.submissionQueue);
+  cqeType* cqeAddr = static_cast<cqeType*>(config.completionQueue);
+
+  const bool is_store = (ioParams.kvOpcode == nvme_kv_cmd_store);
+
+  // Store sources from the write buffer; Retrieve lands in the read buffer.
+  uint8_t* valBuf = is_store ? bufferParams.writeBuffer
+                             : bufferParams.readBuffer;
+  uint64_t valDma = is_store ? bufferParams.writeBufferDma
+                             : bufferParams.readBufferDma;
+  uint64_t* valPhys = is_store ? bufferParams.writePagePhysAddrs
+                               : bufferParams.readPagePhysAddrs;
+  uint32_t value_len = ioParams.kvValueLen;
+  if (value_len > (uint32_t)bufferParams.bufferSize) {
+    value_len = (uint32_t)bufferParams.bufferSize;
+  }
+
+  // Seed the value buffer with a deterministic pattern for Store.
+  //
+  // spdk-5co coherence findings (iGPU-passthrough + qemu-memfd controller):
+  //  - The data buffer MUST be coherent/fine-grained (see allocateGpuAccessible
+  //    buffer); a non-coherent buffer caps bulk Store at a fixed ~382B prefix.
+  //  - Producer stores: NON-TEMPORAL (write-through) beat normal cached stores.
+  //    Coherent buffer + NORMAL stores lands mostly ZEROS (cache not flushed to
+  //    the DMA-visible point by __threadfence_system); NT stores write through.
+  //  - Coherent buffer + NT lands much more (hundreds of KB+) but a RESIDUAL
+  //    doorbell<->data race remains (variable prefix). The real fix is host/
+  //    bridge-side: observing the doorbell must imply data coherence
+  //    (spdk-5co).
+  // Emit the pattern with NT stores from the start (block==0 dataPattern).
+  if (is_store && valBuf != nullptr && value_len > 0) {
+    for (uint32_t i = 0; i < value_len; ++i) {
+      uint32_t rng = ioParams.lfsrSeed + i; // block==0 => base_seed 0, seed^0
+      rng ^= rng >> 16;
+      rng *= 0x85ebca6b;
+      rng ^= rng >> 13;
+      rng *= 0xc2b2ae35;
+      rng ^= rng >> 16;
+      __builtin_nontemporal_store((uint8_t)(rng & 0xFFu), &valBuf[i]);
+    }
+    __threadfence_system();
+  }
+
+  // spdk-5co DIAGNOSTIC: optional settle-spin between staging the value and the
+  // first doorbell ring. If a delay makes the stored content complete, the bulk
+  // Store race is pure drain-timing (data lands given time, the doorbell just
+  // beat it); if not, it is lost writes. Swept via --stage-settle-cycles
+  // (wall_clock64 ticks). 0 = off (default).
+  if (is_store && ioParams.stageSettleCycles > 0) {
+    unsigned long long t0 = wall_clock64();
+    while ((unsigned long long)(wall_clock64() - t0) <
+           ioParams.stageSettleCycles) {
+    }
+  }
+
+  unsigned total_ops = is_store ? (unsigned)ioParams.writeIo
+                                : (unsigned)ioParams.readIo;
+  if (!ioParams.infiniteMode && total_ops == 0) {
+    total_ops = 1;
+  }
+
+  uint16_t cq_head = 0;
+  uint8_t expected_phase = 1;
+  uint16_t sq_tail = 0;
+
+  unsigned op = 0;
+  while ((ioParams.infiniteMode || op < total_ops) &&
+         (config.stopRequested == nullptr ||
+          !xio::XioComLoad(config.stopRequested))) {
+    // ---- build the KV SQE ----
+    sqeType sqeLocal = {};
+    sqeLocal.opcode = ioParams.kvOpcode;
+    sqeLocal.command_id = (uint16_t)(op & 0xFFFFu);
+    sqeLocal.nsid = ioParams.nsid;
+
+    // Value buffer -> PRP1/PRP2 (same path as block I/O).
+    uint64_t addr = valPhys ? valPhys[0] : valDma ? valDma : (uint64_t)valBuf;
+    // PRP-pool sub-slot follows the block convention: write buffer => true,
+    // read buffer => false. Store sources the write buffer, Retrieve the read.
+    uint32_t prpOff = nvmePrpListWordOffset(bufferParams, 0, is_store);
+    uint64_t* prpSlot = bufferParams.prpListPool
+                          ? bufferParams.prpListPool + prpOff
+                          : nullptr;
+    uint32_t prpSlotIdx = nvmePrpListDmaSlotIndex(bufferParams, 0, is_store);
+    uint64_t prpSlotDma = prpListDmaForSlot(bufferParams, prpSlotIdx);
+    calculatePrps(addr, value_len, &sqeLocal, prpSlot, prpSlotDma, valPhys, 0,
+                  prpListPagePhysForSlot(bufferParams, prpSlotIdx),
+                  nvmePrpListPagesPerCmdVal(bufferParams));
+
+    // KV key + key length + value size (CDW2/3/10/11/14/15).
+    kvSqeSetup(&sqeLocal, ioParams.kvKey, ioParams.kvKeyLen, value_len);
+
+    if (!ioParams.infiniteMode && config.startTimes != nullptr) {
+      config.startTimes[op] = wall_clock64();
     }
 
-    unsigned long long int oldMax = config.timingStats->maxDuration;
-    while (tlMax > oldMax) {
-      auto* addr = (unsigned long long int*)&config.timingStats->maxDuration;
-      unsigned long long int prev = atomicCAS(addr, oldMax, tlMax);
-      if (prev == oldMax)
+    nvme_ep::sqeWrite(sqeLocal, &sqeAddr[sq_tail]);
+    sq_tail = (sq_tail + 1) % ioParams.queueSize;
+    nvme_ep::ringDoorbell(sq_tail, doorbellParams);
+
+    // ---- poll the completion ----
+    volatile cqeType* cqe_entry = &cqeAddr[cq_head];
+    cqeType cqe_new;
+    unsigned poll_count = 0;
+    while (true) {
+      if (config.stopRequested != nullptr && poll_count % 100 == 0 &&
+          xio::XioComLoad(config.stopRequested)) {
+        return;
+      }
+      cqe_new = nvme_ep::cqeRead(cqe_entry);
+      if (NVME_CQE_STATUS_PHASE(cqe_new.status) == expected_phase) {
+        // Acquire: the phase bit is the CQE last dword, but cqeRead copies
+        // cdw0 first — one read can capture a stale cdw0 (0) with the
+        // freshly-flipped phase. Fence + re-read so DW0 (KV value length)
+        // is coherent before use.
+        __threadfence_system();
+        cqe_new = nvme_ep::cqeRead(cqe_entry);
         break;
-      oldMax = prev;
+      }
+      if (++poll_count >= NVME_EP_MAX_POLLS) {
+        printf("NVMe KV CQ poll timeout (cq_head=%u expected_phase=%u)\n",
+               (unsigned)cq_head, (unsigned)expected_phase);
+        __builtin_trap();
+      }
     }
+
+    if (!ioParams.infiniteMode && config.endTimes != nullptr) {
+      config.endTimes[op] = wall_clock64();
+    }
+
+    uint8_t sc = nvme_ep::cqeStatusCode(&cqe_new);
+    uint8_t sct = nvme_ep::cqeStatusType(&cqe_new);
+    if (sct == NVME_SCT_GENERIC && sc == NVME_SC_SUCCESS) {
+      if (op == 0 && !is_store) {
+        // Retrieve completion DW0 carries the TRUE stored value length.
+        printf("KV retrieve OK: returned value length = %u bytes\n",
+               (unsigned)cqe_new.cdw0);
+#ifdef NKVX_DBG
+        // spdk-5co axis-2 apparatus: controller->GPU read into this clean,
+        // never-GPU-written buffer reads CORRECT content with no invalidate.
+        __threadfence_system();
+        printf("DBG readbuf[0..11]=%02x %02x %02x %02x %02x %02x %02x %02x "
+               "%02x %02x %02x %02x\n",
+               valBuf[0], valBuf[1], valBuf[2], valBuf[3], valBuf[4], valBuf[5],
+               valBuf[6], valBuf[7], valBuf[8], valBuf[9], valBuf[10],
+               valBuf[11]);
+#endif
+      }
+    } else if (sct == NVME_SCT_GENERIC && sc == NVME_KV_SC_KEY_DOES_NOT_EXIST) {
+      if (op == 0) {
+        printf("KV: key does not exist (sc=0x87)\n");
+      }
+    } else {
+      // sc= is printed via device printf (appears in rocjitsu container log)
+      // and also causes __builtin_trap() so the ctest output shows SegFault.
+      printf("NVMe KV CQE error: sc=0x%02x sct=0x%02x (op=%u)\n", (unsigned)sc,
+             (unsigned)sct, op);
+      // Return instead of trap so printf flushes before exit.
+      return;
+    }
+
+    cq_head = (cq_head + 1) % ioParams.queueSize;
+    if (cq_head == 0) {
+      expected_phase ^= 1;
+    }
+    nvme_ep::ringDoorbell(cq_head, doorbellParams,
+                          doorbellParams.doorbellOffset +
+                            nvme_ep::doorBellStride);
+    op++;
+  }
+}
+
+/**
+ * NVMe Key-Value Exec path (vendor opcode 0x83), single-thread serial.
+ *
+ * Exec is bidirectional over ONE data buffer (ADR-0014): the GPU stages the
+ * request [u16 key_len][key][input] at the head of the (GPU-accessible) read
+ * buffer, the controller gathers it host->device, runs the op-ID-selected
+ * server-side operation, and scatters the result back into the same buffer.
+ * The true output length lands in completion DW0 (Retrieve-style truncation).
+ *
+ * Unlike Store/Retrieve the key does NOT ride the inline CDW slots; it is
+ * length-prefixed in the payload head. CDW10 carries the TOTAL request payload
+ * length (2 + key_len + input_len), CDW12 the output-buffer cap (osize), CDW13
+ * the operation ID. Reuses the same queue / doorbell / PRP / CQ-poll machinery
+ * as @ref driveEndpointKv. Selected when @c ioParams.kvOpcode == 0x83.
+ */
+__device__ static void driveEndpointKvExec(
+  const XioEndpointConfig& config, const nvmeIoParams& ioParams,
+  const nvmeDoorbellParams& doorbellParams,
+  const nvmeBufferParams& bufferParams) {
+  // Serial single-thread routine: it owns the SQ/CQ ring state in locals, so
+  // only thread 0 may drive it (the rest would race the shared queues).
+  if (threadIdx.x != 0 || blockIdx.x != 0) {
+    return;
+  }
+
+  sqeType* sqeAddr = static_cast<sqeType*>(config.submissionQueue);
+  cqeType* cqeAddr = static_cast<cqeType*>(config.completionQueue);
+
+  // The single bidirectional buffer is the WRITE buffer. Exec gathers the
+  // staged request host->controller (same direction as Store, which is proven
+  // to make GPU-written bytes visible to the controller); the read buffer is
+  // set up for the controller->GPU direction only, so GPU writes into it are
+  // not visible to the controller's gather (yielding a zeroed key ->
+  // INVALID_KEY_SIZE). The controller scatters the response back into this same
+  // buffer.
+  uint8_t* buf = bufferParams.writeBuffer;
+  uint64_t bufDma = bufferParams.writeBufferDma;
+  uint64_t* bufPhys = bufferParams.writePagePhysAddrs;
+
+  uint32_t key_len = ioParams.kvKeyLen;
+  uint32_t input_len = ioParams.kvInputLen;
+
+  // osize = output-buffer cap (CDW12), bounded by the actual buffer. The PRP
+  // transfer length advertised to the controller is osize; the target clamps
+  // the scatter-back to it.
+  uint32_t osize = ioParams.kvValueLen;
+  if (osize > (uint32_t)bufferParams.bufferSize) {
+    osize = (uint32_t)bufferParams.bufferSize;
+  }
+
+  // Total request payload [u16 key_len][key][input]. The target rejects
+  // payload_len > osize, so bound the input to make the request fit.
+  uint32_t header_len = (uint32_t)sizeof(uint16_t) + key_len;
+  if (header_len > osize) {
+    printf("NVMe KV Exec: key_len %u + header exceeds osize %u\n",
+           (unsigned)key_len, (unsigned)osize);
+    __builtin_trap();
+  }
+  if (input_len > osize - header_len) {
+    input_len = osize - header_len;
+  }
+  uint32_t payload_len = header_len + input_len;
+
+  // Exec drives off the write buffer, so it is gated on --write-io like Store.
+  unsigned total_ops = (unsigned)ioParams.writeIo;
+  if (!ioParams.infiniteMode && total_ops == 0) {
+    total_ops = 1;
+  }
+
+  uint16_t cq_head = 0;
+  uint8_t expected_phase = 1;
+  uint16_t sq_tail = 0;
+
+  unsigned op = 0;
+  while ((ioParams.infiniteMode || op < total_ops) &&
+         (config.stopRequested == nullptr ||
+          !xio::XioComLoad(config.stopRequested))) {
+    // ---- stage the request payload [u16 key_len][key][input] ----
+    // Restaged every op: the controller overwrites the buffer with the result,
+    // so the next request must be re-laid before resubmission.
+    if (buf != nullptr) {
+      // Non-temporal (write-through) stores: plain GPU stores linger in L2 and
+      // are not flushed to the memfd-backed system memory the host controller
+      // DMAs (read works, write does not -- proven asymmetry). Write-through
+      // stores bypass the cache so the bytes reach system memory directly.
+      const uint8_t* keyBytes = reinterpret_cast<const uint8_t*>(
+        ioParams.kvKey);
+      __builtin_nontemporal_store((uint8_t)(key_len & 0xFFu), &buf[0]);
+      __builtin_nontemporal_store((uint8_t)((key_len >> 8) & 0xFFu), &buf[1]);
+      for (uint32_t i = 0; i < key_len; ++i) {
+        __builtin_nontemporal_store(keyBytes[i], &buf[sizeof(uint16_t) + i]);
+      }
+      // Input: deterministic pattern so the server-side op has real bytes.
+      // MUST be non-temporal like the key above (and the Store path): a cached
+      // xio::dataPattern() store would linger in L2 and the controller's gather
+      // would read stale/zero input. Inline xio::dataPattern's block==0 case
+      // (offset 0) with write-through stores. NOTE (spdk-5co): this lands small
+      // inputs; a BULK input still races the pci-mmio-bridge doorbell.
+      for (uint32_t i = 0; i < input_len; ++i) {
+        uint32_t rng = ioParams.lfsrSeed + i;
+        rng ^= rng >> 16;
+        rng *= 0x85ebca6b;
+        rng ^= rng >> 13;
+        rng *= 0xc2b2ae35;
+        rng ^= rng >> 16;
+        __builtin_nontemporal_store((uint8_t)(rng & 0xFFu),
+                                    &buf[header_len + i]);
+      }
+      // Publish the staged request to system memory BEFORE the controller
+      // gathers it: the raw byte stores above otherwise linger in GPU cache and
+      // the controller reads stale (zero) bytes from the DPTR IOVA -> klp=0 ->
+      // INVALID_KEY_SIZE. System-scope fence makes them globally visible.
+      __threadfence_system();
+    }
+#ifdef NKVX_DBG
+    // spdk-5co reproduction apparatus: dump the staged request + SQE so the
+    // GPU-side encoding can be verified byte-for-byte against ADR-0014. Build
+    // with -DNKVX_DBG to re-demonstrate the coherence bug.
+    if (op == 0) {
+      printf("DBG exec stage: buf=%p bufPhys=%p bufDma=0x%llx key_len=%u "
+             "input_len=%u payload_len=%u osize=%u bytes[0..4]=%02x %02x %02x "
+             "%02x %02x\n",
+             (void*)buf, (void*)bufPhys, (unsigned long long)bufDma,
+             (unsigned)key_len, (unsigned)input_len, (unsigned)payload_len,
+             (unsigned)osize, buf ? buf[0] : 0xEE, buf ? buf[1] : 0xEE,
+             buf ? buf[2] : 0xEE, buf ? buf[3] : 0xEE, buf ? buf[4] : 0xEE);
+    }
+#endif
+
+    // ---- build the KV Exec SQE ----
+    sqeType sqeLocal = {};
+    sqeLocal.opcode = nvme_kv_cmd_exec;
+    sqeLocal.command_id = (uint16_t)(op & 0xFFFFu);
+    sqeLocal.nsid = ioParams.nsid;
+
+    // Bidirectional buffer -> PRP1/PRP2; the transfer length is osize. Use the
+    // write-buffer PRP sub-slot (is_store == true), same convention as Store.
+    uint64_t addr = bufPhys ? bufPhys[0] : bufDma ? bufDma : (uint64_t)buf;
+    uint32_t prpOff = nvmePrpListWordOffset(bufferParams, 0, true);
+    uint64_t* prpSlot = bufferParams.prpListPool
+                          ? bufferParams.prpListPool + prpOff
+                          : nullptr;
+    uint32_t prpSlotIdx = nvmePrpListDmaSlotIndex(bufferParams, 0, true);
+    uint64_t prpSlotDma = prpListDmaForSlot(bufferParams, prpSlotIdx);
+    calculatePrps(addr, osize, &sqeLocal, prpSlot, prpSlotDma, bufPhys, 0,
+                  prpListPagePhysForSlot(bufferParams, prpSlotIdx),
+                  nvmePrpListPagesPerCmdVal(bufferParams));
+
+    // CDW10 = payload_len, CDW12 = osize, CDW13 = op_id; key rides the payload.
+    kvExecSqeSetup(&sqeLocal, payload_len, osize, ioParams.kvOpId);
+#ifdef NKVX_DBG
+    if (op == 0) {
+      printf("DBG exec sqe: opcode=0x%02x nsid=%u prp1=0x%llx prp2=0x%llx "
+             "addr=0x%llx cdw10=%u cdw12=%u cdw13=%u\n",
+             (unsigned)sqeLocal.opcode, (unsigned)sqeLocal.nsid,
+             (unsigned long long)sqeLocal.dptr.prp.prp1,
+             (unsigned long long)sqeLocal.dptr.prp.prp2,
+             (unsigned long long)addr, (unsigned)sqeLocal.cdw10,
+             (unsigned)sqeLocal.cdw12, (unsigned)sqeLocal.cdw13);
+    }
+#endif
+
+    if (!ioParams.infiniteMode && config.startTimes != nullptr) {
+      config.startTimes[op] = wall_clock64();
+    }
+
+    nvme_ep::sqeWrite(sqeLocal, &sqeAddr[sq_tail]);
+    sq_tail = (sq_tail + 1) % ioParams.queueSize;
+    nvme_ep::ringDoorbell(sq_tail, doorbellParams);
+
+    // ---- poll the completion ----
+    volatile cqeType* cqe_entry = &cqeAddr[cq_head];
+    cqeType cqe_new;
+    unsigned poll_count = 0;
+    while (true) {
+      if (config.stopRequested != nullptr && poll_count % 100 == 0 &&
+          xio::XioComLoad(config.stopRequested)) {
+        return;
+      }
+      cqe_new = nvme_ep::cqeRead(cqe_entry);
+      if (NVME_CQE_STATUS_PHASE(cqe_new.status) == expected_phase) {
+        // Fence + re-read so DW0 (true output length) is coherent (same torn-
+        // read guard as the Retrieve path).
+        __threadfence_system();
+        cqe_new = nvme_ep::cqeRead(cqe_entry);
+        break;
+      }
+      if (++poll_count >= NVME_EP_MAX_POLLS) {
+        printf("NVMe KV Exec CQ poll timeout (cq_head=%u expected_phase=%u)\n",
+               (unsigned)cq_head, (unsigned)expected_phase);
+        __builtin_trap();
+      }
+    }
+
+    if (!ioParams.infiniteMode && config.endTimes != nullptr) {
+      config.endTimes[op] = wall_clock64();
+    }
+
+    uint8_t sc = nvme_ep::cqeStatusCode(&cqe_new);
+    uint8_t sct = nvme_ep::cqeStatusType(&cqe_new);
+    if (sct == NVME_SCT_GENERIC && sc == NVME_SC_SUCCESS) {
+      if (op == 0) {
+        // Exec completion DW0 carries the TRUE output length (may exceed osize:
+        // BUFFER_TOO_SMALL semantics, the buffer holds the first osize bytes).
+        printf("KV exec OK: op_id=%u returned output length = %u bytes%s\n",
+               (unsigned)ioParams.kvOpId, (unsigned)cqe_new.cdw0,
+               cqe_new.cdw0 > osize ? " (truncated to osize)" : "");
+#ifdef NKVX_DBG
+        // spdk-5co axis-3 apparatus: the scattered-back result lives in system
+        // memory; reading it via this same buffer the GPU just staged returns
+        // STALE L2 (nontemporal_load is insufficient) -- demonstrates the
+        // self-written-buffer read hazard. A real consumer needs a cache
+        // invalidate or a fresh buffer.
+        __threadfence_system();
+        uint8_t r[8];
+        for (int i = 0; i < 8; ++i) {
+          r[i] = __builtin_nontemporal_load(&buf[i]);
+        }
+        printf(
+          "DBG exec result[0..7]=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+          r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+#endif
+      }
+    } else {
+      // Report and stop gracefully (no __builtin_trap): a trap raises an HSA
+      // hardware exception that wedges the queue and masks the real status. The
+      // non-zero status above is the diagnostic.
+      printf("NVMe KV Exec CQE error: sc=0x%02x sct=0x%02x (op=%u)\n",
+             (unsigned)sc, (unsigned)sct, op);
+      return;
+    }
+
+    cq_head = (cq_head + 1) % ioParams.queueSize;
+    if (cq_head == 0) {
+      expected_phase ^= 1;
+    }
+    nvme_ep::ringDoorbell(cq_head, doorbellParams,
+                          doorbellParams.doorbellOffset +
+                            nvme_ep::doorBellStride);
+    op++;
+  }
+}
+
+/**
+ * NVMe Key-Value cooperative batch path (Store / Retrieve, batch_size > 1).
+ *
+ * The wavefront sibling of @ref driveEndpointKv. Fetches/stores a manifest of
+ * keys (@c ioParams.kvKeysPacked, @c ioParams.kvNumKeys) one doorbell ring at a
+ * time: threads 1..B each encode the KV SQE for one key into its own value-
+ * buffer slot (offset b * value_len), thread 0 rings the SQ doorbell, polls the
+ * B completions, and rings the CQ doorbell — the same coordination as
+ * @ref driveEndpointWavefront, with KV SQE encoding (@ref kvSqeSetupPacked) and
+ * a homogeneous opcode in place of the block read/write mix. One key is
+ * processed per op; in infinite mode the manifest is cycled. Selected when
+ * @c ioParams.kvOpcode != 0 && batch_size > 1.
+ */
+__device__ static void driveEndpointKvWavefront(
+  const XioEndpointConfig& config, const nvmeIoParams& ioParams,
+  const nvmeDoorbellParams& doorbellParams,
+  const nvmeBufferParams& bufferParams) {
+  const unsigned tid = threadIdx.x;
+
+  sqeType* sqeAddr = static_cast<sqeType*>(config.submissionQueue);
+  cqeType* cqeAddr = static_cast<cqeType*>(config.completionQueue);
+
+  const bool is_store = (ioParams.kvOpcode == nvme_kv_cmd_store);
+
+  // Store sources the write buffer; Retrieve lands in the read buffer.
+  uint8_t* valBuf = is_store ? bufferParams.writeBuffer
+                             : bufferParams.readBuffer;
+  uint64_t valDma = is_store ? bufferParams.writeBufferDma
+                             : bufferParams.readBufferDma;
+  uint64_t* valPhys = is_store ? bufferParams.writePagePhysAddrs
+                               : bufferParams.readPagePhysAddrs;
+
+  uint32_t value_len = ioParams.kvValueLen;
+
+  const unsigned num_keys = ioParams.kvNumKeys;
+  if (num_keys == 0 || ioParams.kvKeysPacked == nullptr) {
+    return;
+  }
+
+  // Each in-flight slot needs its own value_len bytes of buffer. Bound the
+  // batch by the queue depth and by how many slots fit in the value buffer.
+  uint32_t batch_size = ioParams.batchSize;
+  if (batch_size > (uint32_t)(ioParams.queueSize - 1)) {
+    batch_size = ioParams.queueSize - 1;
+  }
+  if (value_len > 0) {
+    uint32_t max_slots = (uint32_t)(bufferParams.bufferSize / value_len);
+    if (max_slots == 0)
+      max_slots = 1;
+    if (batch_size > max_slots)
+      batch_size = max_slots;
+  }
+  if (!ioParams.infiniteMode && batch_size > num_keys) {
+    batch_size = num_keys;
+  }
+
+  const bool useBatchTiming = (config.timingStats != nullptr);
+
+  // Shared state managed by thread 0, read by all.
+  __shared__ uint16_t sh_sq_tail;
+  __shared__ uint16_t sh_cq_head;
+  __shared__ uint8_t sh_expected_phase;
+  __shared__ unsigned sh_ops_done;
+  __shared__ unsigned sh_batch_count;
+  __shared__ bool sh_stop;
+  __shared__ bool sh_error;
+  extern __shared__ unsigned long long int sh_startTimes[];
+
+  if (tid == 0) {
+    sh_sq_tail = 0;
+    sh_cq_head = 0;
+    sh_expected_phase = 1;
+    sh_ops_done = 0;
+    sh_stop = false;
+    sh_error = false;
+
+    // Seed the value buffer (all slots) with a deterministic pattern for Store.
+    if (is_store && valBuf != nullptr && value_len > 0) {
+      size_t seedBytes = (size_t)batch_size * value_len;
+      if (seedBytes > bufferParams.bufferSize)
+        seedBytes = bufferParams.bufferSize;
+      xio::DataPatternParams pp{valBuf,           seedBytes,         0,
+                                ioParams.lbaSize, ioParams.lfsrSeed, nullptr};
+      xio::dataPattern(false, pp);
+    }
+  }
+  __syncthreads();
+
+  while (!sh_stop) {
+    // --- Phase 1: thread 0 computes the batch size for this ring ---
+    if (tid == 0) {
+      unsigned bc = batch_size;
+      if (!ioParams.infiniteMode && sh_ops_done + bc > num_keys) {
+        bc = num_keys - sh_ops_done;
+      }
+      sh_batch_count = bc;
+    }
+    __syncthreads();
+
+    const unsigned batch_count = sh_batch_count;
+    const unsigned ops_done = sh_ops_done;
+    const uint16_t sq_tail_base = sh_sq_tail;
+
+    // --- Phase 2: threads 1..B each encode one key's SQE ---
+    if (tid >= 1) {
+      unsigned b = tid - 1;
+      if (b < batch_count) {
+        unsigned op_idx = ops_done + b;
+        unsigned key_idx = op_idx % num_keys; // cycle in infinite mode
+        uint16_t cmd_id = (uint16_t)((op_idx % 65535) + 1);
+
+        sqeType sqeLocal = {};
+        sqeType* sqe = &sqeLocal;
+        sqe->opcode = ioParams.kvOpcode;
+        sqe->command_id = cmd_id;
+        sqe->nsid = ioParams.nsid;
+
+        uint64_t buf_off = (uint64_t)b * value_len;
+        uint32_t pageOff = (uint32_t)(buf_off / NVME_PAGE_SIZE);
+        uint64_t intraPageOff = buf_off % NVME_PAGE_SIZE;
+
+        uint32_t prpOff = nvmePrpListWordOffset(bufferParams, b, is_store);
+        uint64_t* prpSlot = bufferParams.prpListPool
+                              ? bufferParams.prpListPool + prpOff
+                              : nullptr;
+        uint32_t prpSlotIdx = nvmePrpListDmaSlotIndex(bufferParams, b,
+                                                      is_store);
+        uint64_t prpSlotDma = prpListDmaForSlot(bufferParams, prpSlotIdx);
+
+        bool prp_valid = false;
+        if (valBuf != nullptr && value_len > 0 &&
+            buf_off + value_len <= bufferParams.bufferSize) {
+          uint64_t addr = valPhys  ? valPhys[pageOff] + intraPageOff
+                          : valDma ? (valDma + buf_off)
+                                   : (uint64_t)(valBuf + buf_off);
+          calculatePrps(addr, value_len, sqe, prpSlot, prpSlotDma, valPhys,
+                        pageOff,
+                        prpListPagePhysForSlot(bufferParams, prpSlotIdx),
+                        nvmePrpListPagesPerCmdVal(bufferParams));
+          prp_valid = true;
+        }
+
+        if (!prp_valid) {
+          printf("NVMe KV PRP setup failed: tid=%u op_idx=%u b=%u\n", tid,
+                 op_idx, b);
+          sh_error = true;
+        }
+
+        if (!sh_error) {
+          // Key + key length (from the packed manifest) + value size.
+          kvSqeSetupPacked(sqe,
+                           ioParams.kvKeysPacked +
+                             (size_t)key_idx * NVME_KV_PACKED_WORDS_PER_KEY,
+                           value_len);
+
+          if (!ioParams.infiniteMode && config.startTimes != nullptr) {
+            config.startTimes[op_idx] = wall_clock64();
+          } else if (useBatchTiming) {
+            sh_startTimes[b] = wall_clock64();
+          }
+
+          uint16_t my_slot = (sq_tail_base + b) % ioParams.queueSize;
+          nvme_ep::sqeWrite(sqeLocal, &sqeAddr[my_slot]);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (sh_error) {
+      sh_stop = true;
+      break;
+    }
+
+    // --- Phase 3: thread 0 rings the doorbell and polls completions ---
+    if (tid == 0) {
+      uint16_t new_tail = (sq_tail_base + batch_count) % ioParams.queueSize;
+      sh_sq_tail = new_tail;
+
+      nvme_ep::ringDoorbell(new_tail, doorbellParams);
+
+      uint16_t cq_head = sh_cq_head;
+      uint8_t expected_phase = sh_expected_phase;
+
+      for (unsigned b = 0; b < batch_count; b++) {
+        unsigned op_idx = ops_done + b;
+        unsigned key_idx = op_idx % num_keys;
+
+        volatile cqeType* cqe_entry = &cqeAddr[cq_head];
+
+        nvme_ep::cqeType cqe_new;
+        unsigned poll_count = 0;
+        while (true) {
+          if (config.stopRequested != nullptr && poll_count % 100 == 0 &&
+              xio::XioComLoad(config.stopRequested)) {
+            sh_stop = true;
+            break;
+          }
+          cqe_new = nvme_ep::cqeRead(cqe_entry);
+          if (NVME_CQE_STATUS_PHASE(cqe_new.status) == expected_phase) {
+            // Acquire: the phase bit is the CQE last dword, but cqeRead copies
+            // cdw0 first — one read can capture a stale cdw0 (0) with the
+            // freshly-flipped phase. Fence + re-read so DW0 (KV value length)
+            // is coherent before use.
+            __threadfence_system();
+            cqe_new = nvme_ep::cqeRead(cqe_entry);
+            break;
+          }
+          poll_count++;
+          if (poll_count >= NVME_EP_MAX_POLLS) {
+            printf("NVMe KV CQ poll timeout after %u polls (cq_head=%u "
+                   "expected_phase=%u)\n",
+                   poll_count, (unsigned)cq_head, (unsigned)expected_phase);
+            sh_stop = true;
+            break;
+          }
+        }
+
+        if (sh_stop) {
+          break;
+        }
+
+        uint8_t sc = nvme_ep::cqeStatusCode(&cqe_new);
+        uint8_t sct = nvme_ep::cqeStatusType(&cqe_new);
+        // Only report per-key status on the first pass over the manifest; in
+        // infinite mode the keys cycle and would otherwise printf-flood the
+        // very path being measured. Errors below are always reported.
+        const bool first_pass = (op_idx < num_keys);
+        if (sct == NVME_SCT_GENERIC && sc == NVME_SC_SUCCESS) {
+          if (!is_store && first_pass) {
+            // Retrieve completion DW0 carries the TRUE stored value length.
+            printf("KV retrieve OK: key_idx=%u returned value length = %u "
+                   "bytes\n",
+                   key_idx, (unsigned)cqe_new.cdw0);
+          }
+        } else if (sct == NVME_SCT_GENERIC &&
+                   sc == NVME_KV_SC_KEY_DOES_NOT_EXIST) {
+          if (first_pass) {
+            printf("KV: key_idx=%u does not exist (sc=0x87)\n", key_idx);
+          }
+        } else {
+          printf("NVMe KV CQE error: sc=0x%02x sct=0x%02x (key_idx=%u)\n",
+                 (unsigned)sc, (unsigned)sct, key_idx);
+          sh_stop = true;
+          break;
+        }
+
+        if (!ioParams.infiniteMode && config.endTimes != nullptr) {
+          config.endTimes[op_idx] = wall_clock64();
+        } else if (useBatchTiming) {
+          unsigned long long int endTime = wall_clock64();
+          if (endTime > sh_startTimes[b]) {
+            // Thread 0 is the only writer of the queue's stats.
+            const unsigned long long int d = endTime - sh_startTimes[b];
+            foldTimingStatsSingleWriter(config.timingStats, 1ULL, d, d, d);
+          }
+        }
+
+        cq_head = (cq_head + 1) % ioParams.queueSize;
+        if (cq_head == 0) {
+          expected_phase ^= 1;
+        }
+      }
+
+      if (!sh_stop) {
+        nvme_ep::ringDoorbell(cq_head, doorbellParams,
+                              doorbellParams.doorbellOffset +
+                                nvme_ep::doorBellStride);
+      }
+
+      sh_cq_head = cq_head;
+      sh_expected_phase = expected_phase;
+      sh_ops_done = ops_done + batch_count;
+
+      if (!ioParams.infiniteMode && sh_ops_done >= num_keys) {
+        sh_stop = true;
+      }
+      if (config.stopRequested != nullptr &&
+          xio::XioComLoad(config.stopRequested)) {
+        sh_stop = true;
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -862,7 +1610,16 @@ __device__ void driveEndpoint(const XioEndpointConfig& config,
                               const nvmeIoParams& ioParams,
                               const nvmeDoorbellParams& doorbellParams,
                               const nvmeBufferParams& bufferParams) {
-  if (ioParams.batchSize > 1) {
+  if (ioParams.kvOpcode != 0) {
+    if (ioParams.kvOpcode == nvme_kv_cmd_exec) {
+      // Exec is serial single-thread (one bidirectional buffer); no wavefront.
+      driveEndpointKvExec(config, ioParams, doorbellParams, bufferParams);
+    } else if (ioParams.batchSize > 1) {
+      driveEndpointKvWavefront(config, ioParams, doorbellParams, bufferParams);
+    } else {
+      driveEndpointKv(config, ioParams, doorbellParams, bufferParams);
+    }
+  } else if (ioParams.batchSize > 1) {
     driveEndpointWavefront(config, ioParams, doorbellParams, bufferParams);
   } else {
     driveEndpointSingle(config, ioParams, doorbellParams, bufferParams);
@@ -885,11 +1642,103 @@ __device__ void driveEndpoint(const XioEndpointConfig& config,
 __global__ void gpuKernel(XioEndpointConfig config, nvmeIoParams ioParams,
                           nvmeDoorbellParams doorbellParams,
                           nvmeBufferParams bufferParams) {
-  // Ensure endpointConfig is nullptr (host pointer not accessible from GPU)
   config.endpointConfig = nullptr;
-
-  // Call driveEndpoint with struct parameters
   driveEndpoint(config, ioParams, doorbellParams, bufferParams);
+}
+
+/**
+ * One-shot GPU kernel: writes N SQEs, rings SQ doorbell, pauses, rings CQ
+ * head doorbell, then exits.  Used to test the vfu_mmio_write doorbell path
+ * without a persistent CQE-polling loop.  hipDeviceSynchronize() flushes all
+ * deferred stores so QEMU sees both doorbells.  Check SMART for N completions.
+ */
+/* One-shot GPU kernel:
+ *  1. Write N SQEs to the SQ buffer (GPU stores → shared memfd → QEMU reads)
+ *  2. Ring SQ tail doorbell   (GPU store → vfu_mmio_write → QEMU NVMe handler)
+ *  3. Ring CQ head doorbell   (GPU store → vfu_mmio_write → QEMU marks done)
+ *  4. Exit — rocjitsu flushes all deferred stores on kernel exit
+ * hipDeviceSynchronize() ensures all stores reach QEMU before returning. */
+__global__ void gpuKernelOneShot(nvmeIoParams ioParams,
+                                 nvmeDoorbellParams doorbellParams,
+                                 nvmeBufferParams bufferParams,
+                                 volatile sqeType* sq_base, uint32_t q_depth,
+                                 uint32_t N) {
+  const bool is_kv = (ioParams.kvOpcode != 0);
+  const bool is_read = !is_kv && (bufferParams.readBufferDma != 0);
+  for (uint32_t i = 0; i < N; i++) {
+    sqeType sqe = {};
+    sqe.nsid = ioParams.nsid;
+    sqe.command_id = (uint16_t)i;
+    if (is_kv) {
+      sqe.opcode = ioParams.kvOpcode;
+      kvSqeSetup(&sqe, ioParams.kvKey, ioParams.kvKeyLen, ioParams.kvValueLen);
+      if (ioParams.kvOpcode == nvme_kv_cmd_store && bufferParams.writeBufferDma)
+        sqe.dptr.prp.prp1 = bufferParams.writeBufferDma;
+      else if (bufferParams.readBufferDma)
+        sqe.dptr.prp.prp1 = bufferParams.readBufferDma;
+    } else {
+      sqe.opcode = is_read ? nvme_cmd_read : nvme_cmd_write;
+      const uint64_t slba = (uint64_t)ioParams.baseLba +
+                            (uint64_t)i * (uint64_t)ioParams.lbasPerIo;
+      sqeSetup(&sqe, slba, ioParams.lbasPerIo);
+      if (bufferParams.readBufferDma)
+        sqe.dptr.prp.prp1 = bufferParams.readBufferDma;
+      else if (bufferParams.writeBufferDma)
+        sqe.dptr.prp.prp1 = bufferParams.writeBufferDma;
+    }
+    sqeWrite(sqe, &sq_base[i % q_depth]);
+  }
+  __threadfence_system();
+  ringDoorbell((uint16_t)N, doorbellParams, UINT32_MAX);
+  __threadfence_system();
+  ringDoorbell((uint16_t)N, doorbellParams,
+               doorbellParams.doorbellOffset + doorBellStride);
+  __threadfence_system();
+}
+
+/**
+ * One-shot SQE submit kernel for pci-mmio-bridge (rocjitsu emulated GPU).
+ * Writes ONE NVMe read SQE to the SQ and rings the SQ tail doorbell via the
+ * bridge ring.  The kernel then EXITS so hipDeviceSynchronize() flushes all
+ * deferred GPU stores to the memfd that QEMU polls.
+ */
+__global__ void gpuSubmitOneSqe(volatile sqeType* sq, uint32_t sq_tail,
+                                uint32_t queue_size, nvmeIoParams ioParams,
+                                nvmeBufferParams bufferParams,
+                                nvmeDoorbellParams doorbellParams) {
+  uint32_t slot = sq_tail % queue_size;
+  volatile sqeType* entry = &sq[slot];
+
+  sqeType sqe = {};
+  sqe.opcode = 0x02; // NVMe read
+  sqe.nsid = ioParams.nsid;
+  sqe.command_id = (uint16_t)(sq_tail & 0xFFFFu);
+
+  const uint64_t slba = (uint64_t)ioParams.baseLba +
+                        (uint64_t)sq_tail * (uint64_t)ioParams.lbasPerIo;
+  nvme_ep::sqeSetup(&sqe, slba, ioParams.lbasPerIo);
+
+  if (bufferParams.readBufferDma) {
+    sqe.dptr.prp.prp1 = bufferParams.readBufferDma;
+  }
+
+  nvme_ep::sqeWrite(sqe, entry);
+  __threadfence_system();
+
+  // Ring SQ tail doorbell via bridge — kernel exits after this so
+  // hipDeviceSynchronize() will flush the ring command to the memfd.
+  nvme_ep::ringDoorbell((uint16_t)(sq_tail + 1u), doorbellParams, UINT32_MAX);
+}
+
+/**
+ * One-shot CQ head doorbell kernel for pci-mmio-bridge.
+ * Rings the CQ head doorbell then exits so stores reach QEMU.
+ */
+__global__ void gpuAckOneCqe(uint32_t cq_head, uint32_t queue_size,
+                             nvmeDoorbellParams doorbellParams) {
+  nvme_ep::ringDoorbell((uint16_t)(cq_head + 1u), doorbellParams,
+                        doorbellParams.doorbellOffset +
+                          nvme_ep::doorBellStride);
 }
 
 /**
@@ -1019,17 +1868,17 @@ __global__ void gpuKernelStateful(XioEndpointConfig config,
 /**
  * Persistent NVMe GPU kernel — runs for the lifetime of a fio job.
  *
- * The kernel spins on work_ring[head % depth].seq waiting for the CPU to
- * post new work items (odd seq).  For each item it:
- *   1. Reads lba/lbas/slot/is_write from the work item.
- *   2. Submits one NVMe SQE, rings the SQ doorbell, polls the CQE.
- *   3. Writes back updated queue state to *state.
- *   4. Increments seq to even (signals CPU completion).
- *   5. Loops; exits when *stop_flag becomes non-zero.
+ * Each iteration collects up to batch_depth ready work items from the ring,
+ * submits their SQEs in one burst, rings the SQ doorbell once, then drains
+ * the CQEs.  This pipelined batching hides NVMe RTT latency: at batch_depth=8
+ * the effective per-op latency collapses from ~14 µs to ~2-3 µs (device can
+ * service 8 in-flight commands in parallel), yielding ~8× IOPS per queue vs
+ * QD=1.
  *
- * This eliminates GPU kernel dispatch overhead (~16 µs) from every op.
- * The cost is paid once at kernel launch; all subsequent ops incur only
- * NVMe round-trip latency (~14 µs).
+ * The first work item is always waited on (blocks until CPU posts something or
+ * stop_flag is set).  Additional items (2..batch_depth) are collected only if
+ * they are already ready; the kernel never stalls waiting for items beyond the
+ * first, so single-depth callers are unaffected.
  *
  * @param config        Endpoint config (SQ/CQ GPU pointers).
  * @param ioParams      Template I/O params (nsid, lbaSize, queueSize, …).
@@ -1041,12 +1890,14 @@ __global__ void gpuKernelStateful(XioEndpointConfig config,
  * @param work_ring     CPU→GPU work item array (depth = ring_depth).
  * @param ring_depth    Number of slots in the work ring.
  * @param stop_flag     CPU writes non-zero to request clean exit.
+ * @param batch_depth   Max ops to pipeline per iteration (1 = original QD1).
+ *                      Must be <= ring_depth.
  */
 __global__ void gpuKernelPersistent(
   XioEndpointConfig config, nvmeIoParams ioParams,
   nvmeDoorbellParams doorbellParams, nvmeBufferParams bufParams,
   volatile uint32_t* state, volatile nvmeWorkItem* work_ring,
-  uint32_t ring_depth, volatile uint32_t* stop_flag) {
+  uint32_t ring_depth, volatile uint32_t* stop_flag, uint32_t batch_depth) {
   config.endpointConfig = nullptr;
 
   uint32_t w0 = state[0];
@@ -1060,146 +1911,336 @@ __global__ void gpuKernelPersistent(
   const uint32_t blocks = ioParams.lbasPerIo;
   const size_t xfer_size = (size_t)blocks * ioParams.lbaSize;
 
-  uint32_t index = 0; /* monotonic counter across all ops */
+  if (batch_depth < 1)
+    batch_depth = 1;
+  if (batch_depth > ring_depth)
+    batch_depth = ring_depth;
+
+  uint32_t index = 0; /* monotonic op counter */
 
   while (true) {
-    /* ── Check stop flag ─────────────────────────────── */
     if (*stop_flag)
       break;
 
-    /* ── Wait for next work item ──────────────────────── */
-    volatile nvmeWorkItem* item = &work_ring[index % ring_depth];
-    uint32_t expected_seq = index * 2 + 1;
-    unsigned spin = 0;
-    while (item->seq != expected_seq) {
-      if (*stop_flag)
-        goto done;
-      /* Brief backoff to avoid saturating PCIe with reads */
-      if (++spin > NVME_EP_MAX_POLLS_BEFORE_BACKOFF) {
-        __builtin_amdgcn_s_sleep(1);
-        spin = 0;
+    /* ── Wait for first work item (blocking) ─────────── */
+    volatile nvmeWorkItem* first_item = &work_ring[index % ring_depth];
+    uint32_t first_seq = index * 2 + 1;
+    {
+      unsigned spin = 0;
+      while (first_item->seq != first_seq) {
+        if (*stop_flag)
+          goto done;
+        if (++spin > NVME_EP_MAX_POLLS_BEFORE_BACKOFF) {
+          __threadfence_system();
+          __builtin_amdgcn_s_sleep(1);
+          spin = 0;
+        }
       }
     }
 
-    /* ── Read work item ───────────────────────────────── */
-    uint64_t lba = item->lba;
-    uint32_t lbas_op = item->lbas ? item->lbas : blocks;
-    uint32_t slot = item->slot;
-    bool is_write = (item->is_write != 0);
-    size_t buf_off = (size_t)slot * xfer_size;
-    uint8_t opcode = is_write ? nvme_cmd_write : nvme_cmd_read;
-
-    /* ── Build SQE ────────────────────────────────────── */
-    sqeType sqeLocal = {};
-    sqeLocal.opcode = opcode;
-    sqeLocal.command_id = (uint16_t)((sq_tail % 65535) + 1);
-    sqeLocal.nsid = ioParams.nsid;
-
-    /* DMA address for this slot */
-    bool has_buf = is_write
-                     ? (bufParams.writeBuffer && bufParams.bufferSize > 0)
-                     : (bufParams.readBuffer && bufParams.bufferSize > 0);
-
-    if (has_buf) {
-      uint64_t base_addr;
-      uint64_t* phys_addrs;
-      if (is_write) {
-        base_addr = bufParams.writePagePhysAddrs
-                      ? bufParams.writePagePhysAddrs[buf_off / NVME_PAGE_SIZE]
-                    : bufParams.writeBufferDma
-                      ? (bufParams.writeBufferDma + buf_off)
-                      : (uint64_t)(bufParams.writeBuffer + buf_off);
-        phys_addrs = bufParams.writePagePhysAddrs;
-      } else {
-        base_addr = bufParams.readPagePhysAddrs
-                      ? bufParams.readPagePhysAddrs[buf_off / NVME_PAGE_SIZE]
-                    : bufParams.readBufferDma
-                      ? (bufParams.readBufferDma + buf_off)
-                      : (uint64_t)(bufParams.readBuffer + buf_off);
-        phys_addrs = bufParams.readPagePhysAddrs;
-      }
-
-      uint64_t* prpSlot = nullptr;
-      uint64_t prpDma = 0;
-      if (bufParams.prpEntriesPerCmd > 0 &&
-          (bufParams.prpListPool || bufParams.prpListPoolDma)) {
-        /* prpListPool=nullptr means PRP list is pre-populated (by the
-         * rxio_prp_prefill setup kernel); skip GPU writes, just set PRP2. */
-        prpSlot = bufParams.prpListPool
-                    ? (bufParams.prpListPool +
-                       (size_t)slot * bufParams.prpEntriesPerCmd)
-                    : nullptr;
-        prpDma = prpListDmaForSlot(bufParams, slot);
-      }
-      uint32_t pageOff = (uint32_t)(buf_off / NVME_PAGE_SIZE);
-      calculatePrps(base_addr, (size_t)lbas_op * ioParams.lbaSize, &sqeLocal,
-                    prpSlot, prpDma, phys_addrs, pageOff);
+    /* ── Count additional ready items (non-blocking peek) ─ */
+    uint32_t n = 1;
+    while (n < batch_depth) {
+      uint32_t next_idx = index + n;
+      volatile nvmeWorkItem* next = &work_ring[next_idx % ring_depth];
+      if (next->seq != next_idx * 2 + 1)
+        break;
+      n++;
     }
+    /* Record the base index for this batch */
+    uint32_t batch_base = index;
+    index += n;
 
-    sqeSetup(&sqeLocal, lba, lbas_op);
-    nvme_ep::sqeWrite(sqeLocal, &sqeAddr[sq_tail]);
-    sq_tail = (sq_tail + 1) % ioParams.queueSize;
+    /* ── Submit n SQEs ────────────────────────────────── */
+    for (uint32_t i = 0; i < n; i++) {
+      uint32_t bi = batch_base + i;
+      volatile nvmeWorkItem* item = &work_ring[bi % ring_depth];
+      uint64_t lba = item->lba;
+      uint32_t lbas_op = item->lbas ? item->lbas : blocks;
+      uint32_t slot = item->slot;
+      bool is_write = (item->is_write != 0);
+      size_t buf_off = (size_t)slot * xfer_size;
+      uint8_t opcode = is_write ? nvme_cmd_write : nvme_cmd_read;
+
+      sqeType sqeLocal = {};
+      sqeLocal.opcode = opcode;
+      sqeLocal.command_id = (uint16_t)((sq_tail % 65535) + 1);
+      sqeLocal.nsid = ioParams.nsid;
+
+      bool has_buf = is_write
+                       ? (bufParams.writeBuffer && bufParams.bufferSize > 0)
+                       : (bufParams.readBuffer && bufParams.bufferSize > 0);
+
+      if (has_buf) {
+        uint64_t base_addr;
+        uint64_t* phys_addrs;
+        if (is_write) {
+          base_addr = bufParams.writePagePhysAddrs
+                        ? bufParams.writePagePhysAddrs[buf_off / NVME_PAGE_SIZE]
+                      : bufParams.writeBufferDma
+                        ? (bufParams.writeBufferDma + buf_off)
+                        : (uint64_t)(bufParams.writeBuffer + buf_off);
+          phys_addrs = bufParams.writePagePhysAddrs;
+        } else {
+          base_addr = bufParams.readPagePhysAddrs
+                        ? bufParams.readPagePhysAddrs[buf_off / NVME_PAGE_SIZE]
+                      : bufParams.readBufferDma
+                        ? (bufParams.readBufferDma + buf_off)
+                        : (uint64_t)(bufParams.readBuffer + buf_off);
+          phys_addrs = bufParams.readPagePhysAddrs;
+        }
+
+        uint64_t* prpSlot = nullptr;
+        uint64_t prpDma = 0;
+        if (bufParams.prpEntriesPerCmd > 0 &&
+            (bufParams.prpListPool || bufParams.prpListPoolDma)) {
+          /* prpListPool=nullptr means PRP list is pre-populated (by the
+           * rxio_prp_prefill setup kernel); skip GPU writes, just set PRP2. */
+          prpSlot = bufParams.prpListPool
+                      ? (bufParams.prpListPool +
+                         (size_t)slot * bufParams.prpEntriesPerCmd)
+                      : nullptr;
+          prpDma = prpListDmaForSlot(bufParams, slot);
+        }
+        uint32_t pageOff = (uint32_t)(buf_off / NVME_PAGE_SIZE);
+        calculatePrps(base_addr, (size_t)lbas_op * ioParams.lbaSize, &sqeLocal,
+                      prpSlot, prpDma, phys_addrs, pageOff);
+      }
+
+      sqeSetup(&sqeLocal, lba, lbas_op);
+      nvme_ep::sqeWrite(sqeLocal, &sqeAddr[sq_tail]);
+      sq_tail = (sq_tail + 1) % ioParams.queueSize;
+    }
 
     /* ── SQ doorbell ──────────────────────────────────── */
-    /* Ensure PRP list writes to host-pinned memory are globally visible
-     * (NVMe controller-visible) before the doorbell write to BAR0 MMIO.
-     * Without this fence, write ordering between PCIe and MMIO is not
-     * guaranteed on RDNA/GCN, causing the controller to read stale PRP data. */
-    __builtin_amdgcn_s_waitcnt(0 /* vmcnt=0, expcnt=0, lgkmcnt=0 */);
     nvme_ep::ringDoorbell(sq_tail, doorbellParams);
 
-    /* ── Poll CQE ─────────────────────────────────────── */
-    /* Checks stop_flag periodically so teardown never deadlocks,
-     * and gracefully survives the one-time NVMe controller timeout
-     * that follows a queue recreation after an unclean teardown.   */
-    volatile cqeType* cqe_entry = &cqeAddr[cq_head];
-    unsigned poll_count = 0;
-    bool cq_ok = false;
-    while (true) {
-      if (poll_count % 4096 == 0 && *stop_flag)
-        goto done;
-      cqeType cqe = nvme_ep::cqeRead(cqe_entry);
-      if (NVME_CQE_STATUS_PHASE(cqe.status) == expected_phase) {
-        cq_ok = true;
-        break;
+    /* ── Poll n CQEs ─────────────────────────────────── */
+    for (uint32_t i = 0; i < n; i++) {
+      volatile cqeType* cqe_entry = &cqeAddr[cq_head];
+      unsigned poll_count = 0;
+      while (true) {
+        if (poll_count % 4096 == 0 && *stop_flag)
+          goto done;
+        cqeType cqe = nvme_ep::cqeRead(cqe_entry);
+        if (NVME_CQE_STATUS_PHASE(cqe.status) == expected_phase)
+          break;
+        poll_count++;
+        if (poll_count % NVME_EP_MAX_POLLS_BEFORE_BACKOFF == 0) {
+          // On rocjitsu, QEMU writes CQEs to memfd but the GPU L1 may hold
+          // stale zeros. global_inv (from __threadfence_system) flushes the
+          // L1 so the next cqeRead sees the fresh CQE written by QEMU.
+          __threadfence_system();
+          __builtin_amdgcn_s_sleep(1);
+        }
       }
-      /* No hard timeout limit — poll indefinitely with backoff.
-       * stop_flag check (every 4096 polls) is the only exit path
-       * other than CQE arrival.  This survives the one-time NVMe
-       * controller reset (~4 s) that follows the first command on a
-       * freshly-created queue after an unclean prior teardown. */
-      poll_count++;
-      if (poll_count % NVME_EP_MAX_POLLS_BEFORE_BACKOFF == 0)
-        __builtin_amdgcn_s_sleep(1);
+      cq_head = (cq_head + 1) % ioParams.queueSize;
+      if (cq_head == 0)
+        expected_phase ^= 1;
     }
-    if (!cq_ok) {
-      index++;
-      goto next_item;
-    }
-    cq_head = (cq_head + 1) % ioParams.queueSize;
-    if (cq_head == 0)
-      expected_phase ^= 1;
 
-    /* ── CQ doorbell ──────────────────────────────────── */
+    /* ── CQ doorbell (once for the whole batch) ──────── */
     nvme_ep::ringDoorbell(cq_head, doorbellParams,
                           doorbellParams.doorbellOffset +
                             nvme_ep::doorBellStride);
 
-    /* ── Signal completion to CPU ─────────────────────── */
-    item->seq = expected_seq + 1; /* even: done */
+    /* ── Signal all completions — recompute pointers from base index ─ */
+    for (uint32_t i = 0; i < n; i++) {
+      uint32_t bi = batch_base + i;
+      volatile nvmeWorkItem* item = &work_ring[bi % ring_depth];
+      item->seq = bi * 2 + 2; /* even: done */
+    }
 
-    /* ── Write back queue state ───────────────────────── */
     state[0] = ((uint32_t)cq_head << 16) | (uint32_t)sq_tail;
     state[1] = (uint32_t)expected_phase;
-
-    index++;
-    continue;
-
-  next_item:; /* jumped here after timeout or stop — state already written */
   }
 
 done:
-  /* Final state write-back before exit */
+  state[0] = ((uint32_t)cq_head << 16) | (uint32_t)sq_tail;
+  state[1] = (uint32_t)expected_phase;
+}
+
+/**
+ * Multi-queue persistent kernel — drives N independent NVMe queues in one
+ * kernel launch.
+ *
+ * Launch with dim3(n_queues) blocks, dim3(1) threads.  blockIdx.x selects
+ * the queue; each block is entirely independent (no cross-block sync).
+ * This increases GPU occupancy proportional to n_queues while still
+ * requiring only one HIP stream and one kernel dispatch.
+ *
+ * Queues may span multiple NVMe controllers (e.g. nvme1 queue 32 as block 0,
+ * nvme2 queue 32 as block 1).  The caller sets up per-queue arrays.
+ *
+ * @param configs         Device pointer to n_queues XioEndpointConfig structs.
+ * @param io_params       Device pointer to n_queues nvmeIoParams structs.
+ * @param doorbell_params Device pointer to n_queues nvmeDoorbellParams structs.
+ * @param buf_params      Device pointer to n_queues nvmeBufferParams structs.
+ * @param queue_states    Pinned host memory: n_queues × 2 uint32_t words
+ *                        (state[qid*2+0]=sq_tail|cq_head,
+ * state[qid*2+1]=phase).
+ * @param work_ring       Pinned host memory: n_queues × ring_depth items.
+ *                        Block qid uses work_ring + qid * ring_depth.
+ * @param ring_depth      Slots per queue in the work ring.
+ * @param stop_flag       CPU writes non-zero to stop all queues.
+ * @param batch_depth     Max in-flight ops per queue iteration (≤ ring_depth).
+ */
+__global__ void gpuKernelMultiQueuePersistent(
+  const XioEndpointConfig* configs, const nvmeIoParams* io_params,
+  const nvmeDoorbellParams* doorbell_params, const nvmeBufferParams* buf_params,
+  volatile uint32_t* queue_states, volatile nvmeWorkItem* work_ring,
+  uint32_t ring_depth, volatile uint32_t* stop_flag, uint32_t batch_depth) {
+  const uint32_t qid = (uint32_t)blockIdx.x;
+
+  XioEndpointConfig config = configs[qid];
+  config.endpointConfig = nullptr;
+  nvmeIoParams ioParams = io_params[qid];
+  nvmeDoorbellParams doorbellParams = doorbell_params[qid];
+  nvmeBufferParams bufParams = buf_params[qid];
+
+  volatile uint32_t* state = queue_states + qid * 2;
+  volatile nvmeWorkItem* my_ring = work_ring + (uint64_t)qid * ring_depth;
+
+  uint32_t w0 = state[0];
+  uint16_t sq_tail = (uint16_t)(w0 & 0xFFFFu);
+  uint16_t cq_head = (uint16_t)(w0 >> 16);
+  uint8_t expected_phase = (uint8_t)(state[1] & 0x1u);
+
+  sqeType* sqeAddr = static_cast<sqeType*>(config.submissionQueue);
+  cqeType* cqeAddr = static_cast<cqeType*>(config.completionQueue);
+
+  const uint32_t blocks = ioParams.lbasPerIo;
+  const size_t xfer_size = (size_t)blocks * ioParams.lbaSize;
+
+  if (batch_depth < 1)
+    batch_depth = 1;
+  if (batch_depth > ring_depth)
+    batch_depth = ring_depth;
+
+  uint32_t index = 0;
+
+  while (true) {
+    if (*stop_flag)
+      break;
+
+    volatile nvmeWorkItem* first_item = &my_ring[index % ring_depth];
+    uint32_t first_seq = index * 2 + 1;
+    {
+      unsigned spin = 0;
+      while (first_item->seq != first_seq) {
+        if (*stop_flag)
+          goto done;
+        if (++spin > NVME_EP_MAX_POLLS_BEFORE_BACKOFF) {
+          __threadfence_system();
+          __builtin_amdgcn_s_sleep(1);
+          spin = 0;
+        }
+      }
+    }
+
+    uint32_t n = 1;
+    while (n < batch_depth) {
+      uint32_t next_idx = index + n;
+      if (my_ring[next_idx % ring_depth].seq != next_idx * 2 + 1)
+        break;
+      n++;
+    }
+    uint32_t batch_base = index;
+    index += n;
+
+    for (uint32_t i = 0; i < n; i++) {
+      uint32_t bi = batch_base + i;
+      volatile nvmeWorkItem* item = &my_ring[bi % ring_depth];
+      uint64_t lba = item->lba;
+      uint32_t lbas_op = item->lbas ? item->lbas : blocks;
+      uint32_t slot = item->slot;
+      bool is_write = (item->is_write != 0);
+      size_t buf_off = (size_t)slot * xfer_size;
+      uint8_t opcode = is_write ? nvme_cmd_write : nvme_cmd_read;
+
+      sqeType sqeLocal = {};
+      sqeLocal.opcode = opcode;
+      sqeLocal.command_id = (uint16_t)((sq_tail % 65535) + 1);
+      sqeLocal.nsid = ioParams.nsid;
+
+      bool has_buf = is_write
+                       ? (bufParams.writeBuffer && bufParams.bufferSize > 0)
+                       : (bufParams.readBuffer && bufParams.bufferSize > 0);
+
+      if (has_buf) {
+        uint64_t base_addr;
+        uint64_t* phys_addrs;
+        if (is_write) {
+          base_addr = bufParams.writePagePhysAddrs
+                        ? bufParams.writePagePhysAddrs[buf_off / NVME_PAGE_SIZE]
+                      : bufParams.writeBufferDma
+                        ? (bufParams.writeBufferDma + buf_off)
+                        : (uint64_t)(bufParams.writeBuffer + buf_off);
+          phys_addrs = bufParams.writePagePhysAddrs;
+        } else {
+          base_addr = bufParams.readPagePhysAddrs
+                        ? bufParams.readPagePhysAddrs[buf_off / NVME_PAGE_SIZE]
+                      : bufParams.readBufferDma
+                        ? (bufParams.readBufferDma + buf_off)
+                        : (uint64_t)(bufParams.readBuffer + buf_off);
+          phys_addrs = bufParams.readPagePhysAddrs;
+        }
+        uint64_t* prpSlot = nullptr;
+        uint64_t prpDma = 0;
+        if (bufParams.prpListPool && bufParams.prpEntriesPerCmd > 0) {
+          prpSlot = bufParams.prpListPool +
+                    (size_t)slot * bufParams.prpEntriesPerCmd;
+          prpDma = bufParams.prpListPoolDma + (uint64_t)slot * NVME_PAGE_SIZE;
+        }
+        uint32_t pageOff = (uint32_t)(buf_off / NVME_PAGE_SIZE);
+        calculatePrps(base_addr, (size_t)lbas_op * ioParams.lbaSize, &sqeLocal,
+                      prpSlot, prpDma, phys_addrs, pageOff);
+      }
+
+      sqeSetup(&sqeLocal, lba, lbas_op);
+      nvme_ep::sqeWrite(sqeLocal, &sqeAddr[sq_tail]);
+      sq_tail = (sq_tail + 1) % ioParams.queueSize;
+    }
+
+    nvme_ep::ringDoorbell(sq_tail, doorbellParams);
+
+    for (uint32_t i = 0; i < n; i++) {
+      volatile cqeType* cqe_entry = &cqeAddr[cq_head];
+      unsigned poll_count = 0;
+      while (true) {
+        if (poll_count % 4096 == 0 && *stop_flag)
+          goto done;
+        cqeType cqe = nvme_ep::cqeRead(cqe_entry);
+        if (NVME_CQE_STATUS_PHASE(cqe.status) == expected_phase)
+          break;
+        poll_count++;
+        if (poll_count % NVME_EP_MAX_POLLS_BEFORE_BACKOFF == 0) {
+          // On rocjitsu, QEMU writes CQEs to memfd but the GPU L1 may hold
+          // stale zeros. global_inv (from __threadfence_system) flushes the
+          // L1 so the next cqeRead sees the fresh CQE written by QEMU.
+          __threadfence_system();
+          __builtin_amdgcn_s_sleep(1);
+        }
+      }
+      cq_head = (cq_head + 1) % ioParams.queueSize;
+      if (cq_head == 0)
+        expected_phase ^= 1;
+    }
+
+    nvme_ep::ringDoorbell(cq_head, doorbellParams,
+                          doorbellParams.doorbellOffset +
+                            nvme_ep::doorBellStride);
+
+    for (uint32_t i = 0; i < n; i++) {
+      uint32_t bi = batch_base + i;
+      my_ring[bi % ring_depth].seq = bi * 2 + 2;
+    }
+
+    state[0] = ((uint32_t)cq_head << 16) | (uint32_t)sq_tail;
+    state[1] = (uint32_t)expected_phase;
+  }
+
+done:
   state[0] = ((uint32_t)cq_head << 16) | (uint32_t)sq_tail;
   state[1] = (uint32_t)expected_phase;
 }
@@ -1533,15 +2574,20 @@ __host__ std::string validateConfig(nvmeEpConfig* config) {
                       target.topQueueId);
     }
 
-    // Detect LBA size from controller/namespace
-    unsigned detected_lba_size = 0;
-    int lba_ret = queryLbaSize(target.controller.c_str(), target.nsid,
-                               &detected_lba_size);
-    if (lba_ret != 0) {
-      return "Failed to obtain LBA size from " + target.controller + ": " +
-             std::string(strerror(-lba_ret));
+    // Detect LBA size from controller/namespace. Skip for KV ops: the
+    // namespace has no LBA format, queryLbaSize would I/O-error against a
+    // KV-only controller, and the nominal value (512) is filled in by the
+    // KV validation block below.
+    if (config->ioParams.kvOp.empty()) {
+      unsigned detected_lba_size = 0;
+      int lba_ret = queryLbaSize(target.controller.c_str(), target.nsid,
+                                 &detected_lba_size);
+      if (lba_ret != 0) {
+        return "Failed to obtain LBA size from " + target.controller + ": " +
+               std::string(strerror(-lba_ret));
+      }
+      target.lbaSize = detected_lba_size;
     }
-    target.lbaSize = detected_lba_size;
 
     // Transfer size, PRP list geometry and data buffer sizing are computed
     // once and shared by every lane, so a mixed-format set of controllers
@@ -1615,26 +2661,132 @@ __host__ std::string validateConfig(nvmeEpConfig* config) {
 
   // Validate --verify constraints
   if (config->verify) {
-    if (config->ioParams.writeIo == 0)
-      return "--verify requires --write-io (reads cannot be "
-             "verified without a preceding write phase)";
-    if (config->ioParams.readIo == 0)
-      return "--verify requires --read-io (nothing to verify "
-             "without a read phase)";
-    if (config->ioParams.readIo > config->ioParams.writeIo)
-      return "--verify requires --read-io <= --write-io "
-             "(reads beyond the written range hit LBAs "
-             "that were never seeded with the LFSR pattern)";
+    const bool verifyKvMode = !config->ioParams.kvOp.empty();
+    if (!verifyKvMode) {
+      // LBA mode: write-then-read in one pass
+      if (config->ioParams.writeIo == 0)
+        return "--verify requires --write-io (reads cannot be "
+               "verified without a preceding write phase)";
+      if (config->ioParams.readIo == 0)
+        return "--verify requires --read-io (nothing to verify "
+               "without a read phase)";
+      if (config->ioParams.readIo > config->ioParams.writeIo)
+        return "--verify requires --read-io <= --write-io "
+               "(reads beyond the written range hit LBAs "
+               "that were never seeded with the LFSR pattern)";
+      if (config->ioParams.batchSize > 1)
+        return "--verify requires --batch-size 1 (wavefront "
+               "batching intermixes write and read ops, "
+               "preventing correct read-back verification)";
+    } else {
+      // KV mode: retrieve-only pass; the store was a preceding invocation.
+      // The LFSR seed must match what the store used.
+      if (config->ioParams.kvOp != "retrieve")
+        return "--verify in KV mode requires --kv-op retrieve "
+               "(run a store first with the same --lfsr-seed)";
+    }
     if (config->ioParams.infiniteMode)
       return "--verify is incompatible with --infinite";
-    if (config->ioParams.batchSize > 1)
-      return "--verify requires --batch-size 1 (wavefront "
-             "batching intermixes write and read ops, "
-             "preventing correct read-back verification)";
   }
 
-  // Detect PCI MMIO bridge BDF if --pci-mmio-bridge is set
+  // ---- KV mode validation ----
+  // In KV mode the LBA format doesn't apply; supply a nominal lbaSize so the
+  // buffer-sizing and pattern-seeding code doesn't hit divide-by-zero.
+  if (!config->ioParams.kvOp.empty()) {
+    if (config->ioParams.kvOp != "store" &&
+        config->ioParams.kvOp != "retrieve" &&
+        config->ioParams.kvOp != "exec") {
+      return "--kv-op must be 'store', 'retrieve', or 'exec'";
+    }
+    if (config->ioParams.kvOp == "exec") {
+      if (config->ioParams.kvKey.empty()) {
+        return "--kv-op exec requires --key";
+      }
+      if (config->ioParams.kvKey.size() > NVME_KV_KEY_MAX_LEN) {
+        return "--key must be 1..16 bytes for --kv-op exec";
+      }
+      if (!config->ioParams.kvKeys.empty()) {
+        return "--kv-op exec does not support --keys (manifest)";
+      }
+      if (config->ioParams.batchSize > 1) {
+        return "--kv-op exec does not support --batch-size > 1";
+      }
+      if (config->ioParams.writeIo == 0) {
+        return "--kv-op exec requires --write-io > 0";
+      }
+      if (config->ioParams.lbaSize == 0)
+        config->ioParams.lbaSize = 512;
+    } else {
+      const bool haveSingle = !config->ioParams.kvKey.empty();
+      const bool haveManifest = !config->ioParams.kvKeys.empty();
+      if (!haveSingle && !haveManifest)
+        return "KV mode requires --key or --keys";
+      if (haveSingle && config->ioParams.kvKey.size() > NVME_KV_KEY_MAX_LEN)
+        return "--key must be 1..16 bytes for KV mode";
+      for (const std::string& k : config->ioParams.kvKeys) {
+        if (k.empty() || k.size() > NVME_KV_KEY_MAX_LEN)
+          return "each --keys entry must be 1..16 bytes for KV mode";
+      }
+      if (config->ioParams.kvKeys.size() > 1 && config->ioParams.batchSize <= 1)
+        return "--keys (multiple) requires --batch-size > 1 (wavefront KV)";
+      if (config->ioParams.kvOp == "store" && config->ioParams.writeIo == 0)
+        return "--kv-op store requires --write-io > 0";
+      if (config->ioParams.kvOp == "retrieve" && config->ioParams.readIo == 0)
+        return "--kv-op retrieve requires --read-io > 0";
+      if (config->ioParams.lbaSize == 0)
+        config->ioParams.lbaSize = 512;
+    }
+    // Override per-target lbaSize with the nominal value for KV namespaces.
+    for (auto& target : config->targets)
+      if (target.lbaSize == 0)
+        target.lbaSize = 512;
+  }
+
+  // Detect PCI MMIO bridge BDF if --pci-mmio-bridge is set.
+  // NOTE: --pci-mmio-bridge is deprecated.  It is only needed for older
+  // rocjitsu images without QEMU vram-dev wiring.  When hipHostRegisterIoMemory
+  // succeeds on the NVMe BAR (path 1 — GPU VMID wiring), the bridge is
+  // redundant and rejected.  --pci-mmio-bridge will be removed once all
+  // supported rocjitsu images have vram-dev support.
   if (config->doorbellParams.usePciMmioBridge) {
+    // Probe whether path 1 (hipHostRegisterIoMemory) would succeed on the
+    // NVMe BAR.  If it does, the bridge is unnecessary.
+    if (!config->targets.empty()) {
+      void* probe_cpu = nullptr;
+      void* probe_gpu = nullptr;
+      int probe_ret = mapPciBar(config->targets[0].nvmeTargetBdf, 0, &probe_cpu,
+                                &probe_gpu, 4096);
+      if (probe_ret == 0 && probe_gpu != nullptr) {
+        /* mapPciBar succeeded; check if path 1 gave us a GPU pointer
+         * distinct from the raw BAR GPA (path 1 gives a HIP-mapped VA). */
+        uint64_t bar_gpa = 0;
+        {
+          char res_path[256];
+          uint32_t bdf = config->targets[0].nvmeTargetBdf;
+          snprintf(res_path, sizeof(res_path),
+                   "/sys/bus/pci/devices/%04x:%02x:%02x.%x/resource",
+                   (bdf >> 16) & 0xffff, (bdf >> 8) & 0xff, (bdf >> 3) & 0x1f,
+                   bdf & 0x7);
+          FILE* rf = fopen(res_path, "r");
+          if (rf) {
+            unsigned long s = 0, e = 0, f = 0;
+            if (fscanf(rf, "0x%lx 0x%lx 0x%lx\n", &s, &e, &f) == 3)
+              bar_gpa = s;
+            fclose(rf);
+          }
+        }
+        bool path1_worked = (bar_gpa != 0 &&
+                             reinterpret_cast<uint64_t>(probe_gpu) != bar_gpa);
+        if (path1_worked) {
+          return "--pci-mmio-bridge is not allowed: GPU-direct BAR0 doorbell "
+                 "access is available via QEMU vram-dev wiring "
+                 "(hipHostRegisterIoMemory succeeded).  Remove "
+                 "--pci-mmio-bridge.  Note: the bridge is deprecated and will "
+                 "be removed when older rocjitsu images without vram-dev are "
+                 "retired.";
+        }
+      }
+    }
     uint32_t detected_bdf = 0;
     int bdf_ret = detectPciMmioBridgeBdf(&detected_bdf);
     if (bdf_ret != 0) {
@@ -1650,18 +2802,32 @@ __host__ std::string validateConfig(nvmeEpConfig* config) {
   // by queueSize - 1 (max in-flight SQEs).  It may span
   // multiple wavefronts within one thread block.
   if (config->ioParams.batchSize > 1) {
-    int deviceId = 0;
-    hipError_t hip_err = hipGetDevice(&deviceId);
-    if (hip_err != hipSuccess) {
-      return "Failed to query current HIP device";
+    // Skip GPU device queries on rocjitsu emulated GPU: hipGetDevice triggers
+    // lazy hipInit → amdgpu_vm_make_compute WARN_ON → page cache corruption.
+    // The CPU-only kmod relay path doesn't use GPU kernels so the waveSize and
+    // maxBlockSize constraints don't apply; use safe sentinel values instead.
+    uint32_t waveSize = 64;
+    uint32_t maxBlockSize = 1024;
+    {
+      int emu_mode = 0;
+      FILE* f = fopen("/sys/module/amdgpu/parameters/emu_mode", "r");
+      if (f) {
+        (void)fscanf(f, "%d", &emu_mode);
+        fclose(f);
+      }
+      if (!emu_mode) {
+        int deviceId = 0;
+        hipError_t hip_err = hipGetDevice(&deviceId);
+        if (hip_err != hipSuccess)
+          return "Failed to query current HIP device";
+        hipDeviceProp_t deviceProp;
+        hip_err = hipGetDeviceProperties(&deviceProp, deviceId);
+        if (hip_err != hipSuccess)
+          return "Failed to query HIP device properties";
+        waveSize = (uint32_t)deviceProp.warpSize;
+        maxBlockSize = (uint32_t)deviceProp.maxThreadsPerBlock;
+      }
     }
-    hipDeviceProp_t deviceProp;
-    hip_err = hipGetDeviceProperties(&deviceProp, deviceId);
-    if (hip_err != hipSuccess) {
-      return "Failed to query HIP device properties";
-    }
-    uint32_t waveSize = (uint32_t)deviceProp.warpSize;
-    uint32_t maxBlockSize = (uint32_t)deviceProp.maxThreadsPerBlock;
 
     // batch_size + 1 threads must fit in one block
     if (config->ioParams.batchSize + 1 > maxBlockSize) {
@@ -1838,6 +3004,10 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   nvme_ep::nvmeEpConfig* nvmeConfig = static_cast<nvme_ep::nvmeEpConfig*>(
     config->endpointConfig);
 
+  ROCXIO_LOG_DEBUG("oneShot=%d readIo=%d\n", (int)nvmeConfig->ioParams.oneShot,
+                   nvmeConfig->ioParams.readIo);
+  /* Debug: show the targetIoParams that will be passed to GPU */
+
   if (nvmeConfig->targets.empty()) {
     ROCXIO_LOG_ERROR("No NVMe targets resolved. "
                      "--controller is required.\n");
@@ -1877,21 +3047,35 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   // timing arrays based on numThreads=1.
   uint16_t queue_size = nvmeConfig->queueLength;
 
+  // KV mode op count is the number of keys in the manifest (each processed
+  // once). A single --key counts as a one-entry manifest. Device key buffer is
+  // allocated later, in the goto-cleanup region.
+  const bool kvMode = !nvmeConfig->ioParams.kvOp.empty();
+  const unsigned kvNumKeys =
+    !kvMode ? 0u
+            : (nvmeConfig->ioParams.kvKeys.empty()
+                 ? 1u
+                 : (unsigned)nvmeConfig->ioParams.kvKeys.size());
+  uint32_t* kvKeysDev = nullptr;
+
   // Compute effective batch size matching the device-side
   // logic: batchSize 0 means "all at once" (total_ops in
-  // finite mode, queueSize-1 in infinite mode).
+  // finite mode, queueSize-1 in infinite mode). In KV mode total_ops is the
+  // key count rather than readIo + writeIo.
   uint32_t effBatch = nvmeConfig->ioParams.batchSize;
   if (effBatch == 0) {
-    unsigned total_ops = (unsigned)nvmeConfig->ioParams.readIo +
-                         (unsigned)nvmeConfig->ioParams.writeIo;
+    unsigned total_ops = kvMode ? kvNumKeys
+                                : (unsigned)nvmeConfig->ioParams.readIo +
+                                    (unsigned)nvmeConfig->ioParams.writeIo;
     effBatch = nvmeConfig->ioParams.infiniteMode ? (uint32_t)(queue_size - 1)
                                                  : total_ops;
   }
   if (effBatch > (uint32_t)(queue_size - 1))
     effBatch = queue_size - 1;
   {
-    unsigned total_ops = (unsigned)nvmeConfig->ioParams.readIo +
-                         (unsigned)nvmeConfig->ioParams.writeIo;
+    unsigned total_ops = kvMode ? kvNumKeys
+                                : (unsigned)nvmeConfig->ioParams.readIo +
+                                    (unsigned)nvmeConfig->ioParams.writeIo;
     if (!nvmeConfig->ioParams.infiniteMode && effBatch > total_ops)
       effBatch = total_ops;
   }
@@ -1906,27 +3090,65 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   ROCXIO_LOG_INFO("Using queue length: %u entries\n", queue_size);
 
   // ---- Doorbell access setup (shared) ----
+  void* shadow_virt = nullptr;
+  bool is_rocjitsu_shadow = false;
   if (nvmeConfig->doorbellParams.usePciMmioBridge) {
-    void* shadow_virt = nullptr;
-    int ret_shadow = mapMmioBridgeShadowBuffer(
-      nvmeConfig->doorbellParams.mmioBridgeBdf, &shadow_virt);
-    if (ret_shadow < 0) {
-      ROCXIO_LOG_ERROR("Failed to map PCI MMIO bridge "
-                       "shadow buffer.\n");
-      return hipErrorInvalidValue;
-    }
-    ROCXIO_LOG_INFO("PCI MMIO bridge shadow buffer "
-                    "mapped at %p.\n",
-                    shadow_virt);
     const size_t shadow_size = 8192;
-    void* shadow_gpu_ptr = nullptr;
-    int ret_reg = registerMmioBridgeShadowBufferForGpu(shadow_virt, shadow_size,
-                                                       &shadow_gpu_ptr);
-    if (ret_reg < 0) {
-      ROCXIO_LOG_ERROR("Failed to register PCI MMIO bridge "
-                       "shadow buffer.\n");
-      return hipErrorInvalidValue;
+
+    bool is_emulated_top = false;
+    if (!nvmeConfig->controllers.empty()) {
+      detectEmulatedNvme(nvmeConfig->controllers[0].c_str(), &is_emulated_top);
     }
+    if (is_emulated_top) {
+      is_rocjitsu_shadow = true;
+      int ret_alloc = allocMmioBridgeShadowBufferRocjitsu(
+        nvmeConfig->doorbellParams.mmioBridgeBdf, shadow_size, &shadow_virt);
+      if (ret_alloc < 0) {
+        ROCXIO_LOG_ERROR("Failed to allocate rocjitsu shadow buffer.\n");
+        return hipErrorInvalidValue;
+      }
+      // Start kmod relay: polls the ring from guest kernel space and writes
+      // NVMe doorbell via ioremap — bypasses rocjitsu's deferred store delay.
+      uint64_t ring_gpa = getPhysAddr(shadow_virt);
+      if (ring_gpa) {
+        int relay_ret = startKmodNvmeRelay(
+          ring_gpa, nvmeConfig->doorbellParams.nvmeTargetBdf);
+        if (relay_ret < 0) {
+          ROCXIO_LOG_WARN(
+            "kmod relay unavailable (err %d); falling back to QEMU bridge\n",
+            relay_ret);
+        }
+      }
+    } else {
+      int ret_shadow = mapMmioBridgeShadowBuffer(
+        nvmeConfig->doorbellParams.mmioBridgeBdf, &shadow_virt);
+      if (ret_shadow < 0) {
+        ROCXIO_LOG_ERROR("Failed to map PCI MMIO bridge shadow buffer.\n");
+        return hipErrorInvalidValue;
+      }
+    }
+    ROCXIO_LOG_INFO("PCI MMIO bridge shadow buffer at %p.\n", shadow_virt);
+
+    void* shadow_gpu_ptr = nullptr;
+    if (is_rocjitsu_shadow) {
+      // Ring buffer is posix_memalign (guest memfd-backed guest RAM).
+      // CPU writes go to the memfd pages → kmod relay sees them immediately.
+      // The GPU ptr is the same VA for CPU use; the GPU kernel doesn't write
+      // to the ring in the CPU-only one-shot path.
+      shadow_gpu_ptr = shadow_virt;
+      ROCXIO_LOG_INFO("rocjitsu: shadow ring at cpu=%p (posix_memalign)\n",
+                      shadow_virt);
+    } else {
+      int ret_reg = registerMmioBridgeShadowBufferForGpu(shadow_virt,
+                                                         shadow_size,
+                                                         &shadow_gpu_ptr);
+      if (ret_reg < 0) {
+        ROCXIO_LOG_ERROR("Failed to register PCI MMIO bridge shadow buffer.\n");
+        return hipErrorInvalidValue;
+      }
+    }
+    ROCXIO_LOG_INFO("pci-mmio-bridge shadow buffer: cpu=%p gpu=%p\n",
+                    shadow_virt, shadow_gpu_ptr);
     nvmeConfig->doorbellParams.shadowBufferVirt = shadow_gpu_ptr;
   } else {
     // One BAR0 mapping per controller. validateConfig() rejects the MMIO
@@ -1952,10 +3174,13 @@ __host__ hipError_t run(XioEndpointConfig* config) {
                          target.controller.c_str());
         return hipErrorInvalidValue;
       }
+      // On rocjitsu (emu_mode=1) bar0_gpu is the BAR GPA so GPU stores
+      // trigger vfu_mmio_write → QEMU address_space_write → NVMe handler.
       ROCXIO_LOG_INFO("%s: NVMe BAR0 mapped for direct doorbell access "
                       "at %p.\n",
                       target.controller.c_str(), bar0_gpu);
       target.bar0Gpu = bar0_gpu;
+      target.bar0Cpu = bar0_cpu; /* CPU MMIO VA for one-shot CQ doorbell */
     }
     nvmeConfig->doorbellParams.nvmeBar0Gpu = nvmeConfig->targets[0].bar0Gpu;
   }
@@ -1971,21 +3196,24 @@ __host__ hipError_t run(XioEndpointConfig* config) {
     }
   }
 
-  // ---- Namespace capacity query (per target) ----
-  for (size_t t = 0; t < numTargets; t++) {
-    nvme_ep::NvmeTarget& target = nvmeConfig->targets[t];
-    uint64_t namespace_capacity = 0;
-    int cap_ret = queryNamespaceCapacity(target.controller.c_str(), target.nsid,
-                                         &namespace_capacity);
-    if (cap_ret != 0 || namespace_capacity == 0) {
-      ROCXIO_LOG_ERROR("Failed to query namespace capacity on %s\n",
-                       target.controller.c_str());
-      return hipErrorInvalidValue;
+  // ---- Namespace capacity query (block mode only) ----
+  // KV namespaces have no block LBA capacity; skip the query in KV mode.
+  if (nvmeConfig->ioParams.kvOp.empty()) {
+    for (size_t t = 0; t < numTargets; t++) {
+      nvme_ep::NvmeTarget& target = nvmeConfig->targets[t];
+      uint64_t namespace_capacity = 0;
+      int cap_ret = queryNamespaceCapacity(target.controller.c_str(),
+                                           target.nsid, &namespace_capacity);
+      if (cap_ret != 0 || namespace_capacity == 0) {
+        ROCXIO_LOG_ERROR("Failed to query namespace capacity on %s\n",
+                         target.controller.c_str());
+        return hipErrorInvalidValue;
+      }
+      target.lbaRangeLbas = namespace_capacity;
+      ROCXIO_LOG_INFO("%s: using full namespace capacity: %llu LBAs\n",
+                      target.controller.c_str(),
+                      (unsigned long long)target.lbaRangeLbas);
     }
-    target.lbaRangeLbas = namespace_capacity;
-    ROCXIO_LOG_INFO("%s: using full namespace capacity: %llu LBAs\n",
-                    target.controller.c_str(),
-                    (unsigned long long)target.lbaRangeLbas);
   }
 
   bool useRandomAccess = (nvmeConfig->ioParams.accessPattern == "random");
@@ -2005,8 +3233,55 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   ioParams.lbasPerIo = nvmeConfig->ioParams.lbasPerIo;
   ioParams.queueSize = queue_size;
   ioParams.infiniteMode = nvmeConfig->ioParams.infiniteMode;
-  ioParams.batchSize = nvmeConfig->ioParams.batchSize;
+  // In KV mode the device dispatch and the host thread/PRP/buffer sizing must
+  // agree on the batch: pass the already-clamped effBatch (clamped to key count
+  // and queue depth) so a single-key request with --batch-size > 1 collapses to
+  // the serial path instead of launching a worker-less wavefront over a zeroed
+  // SQE. The block path keeps the raw value (unchanged).
+  ioParams.batchSize = kvMode ? effBatch
+                              : (uint32_t)nvmeConfig->ioParams.batchSize;
   ioParams.wavefrontSize = nvmeConfig->wavefrontSize;
+  ioParams.stageSettleCycles = nvmeConfig->ioParams.stageSettleCycles;
+
+  // ---- NVMe Key-Value mode (kvOpcode == 0 => normal block mode) ----
+  ioParams.kvOpcode = 0;
+  ioParams.kvKeyLen = 0;
+  ioParams.kvValueLen = 0;
+  ioParams.kvKey[0] = ioParams.kvKey[1] = ioParams.kvKey[2] =
+    ioParams.kvKey[3] = 0;
+  ioParams.kvKeysPacked = nullptr;
+  ioParams.kvNumKeys = 0;
+  ioParams.kvOpId = 0;
+  ioParams.kvInputLen = 0;
+  if (!nvmeConfig->ioParams.kvOp.empty()) {
+    if (nvmeConfig->ioParams.kvOp == "store") {
+      ioParams.kvOpcode = (uint8_t)nvme_kv_cmd_store;
+    } else if (nvmeConfig->ioParams.kvOp == "exec") {
+      ioParams.kvOpcode = (uint8_t)nvme_kv_cmd_exec;
+      ioParams.kvOpId = nvmeConfig->ioParams.kvOpId;
+      ioParams.kvInputLen = nvmeConfig->ioParams.kvInputLen;
+    } else {
+      ioParams.kvOpcode = (uint8_t)nvme_kv_cmd_retrieve;
+    }
+    // Single-key serial path uses kvKey[]; if only --keys was given, seed it
+    // from the first manifest entry so batch-size 1 still works.
+    const std::string& kstr = (!nvmeConfig->ioParams.kvKey.empty() ||
+                               nvmeConfig->ioParams.kvKeys.empty())
+                                ? nvmeConfig->ioParams.kvKey
+                                : nvmeConfig->ioParams.kvKeys.front();
+    uint32_t klen = (uint32_t)kstr.size();
+    if (klen > NVME_KV_KEY_MAX_LEN) {
+      klen = NVME_KV_KEY_MAX_LEN;
+    }
+    // Pack the key as a flat little-endian 16-byte image (host is LE).
+    uint8_t kb[NVME_KV_KEY_MAX_LEN] = {0};
+    memcpy(kb, kstr.data(), klen);
+    memcpy(ioParams.kvKey, kb, NVME_KV_KEY_MAX_LEN);
+    ioParams.kvKeyLen = klen;
+    ioParams.kvValueLen = nvmeConfig->ioParams.kvValueLen
+                            ? nvmeConfig->ioParams.kvValueLen
+                            : (uint32_t)nvmeConfig->bufferParams.bufferSize;
+  }
 
   std::vector<nvme_ep::nvmeIoParams> targetIoParams(numTargets, ioParams);
   for (size_t t = 0; t < numTargets; t++) {
@@ -2026,7 +3301,10 @@ __host__ hipError_t run(XioEndpointConfig* config) {
     if (eff_batch > (uint32_t)(queue_size - 1)) {
       eff_batch = queue_size - 1;
     }
-    uint64_t xfer = (uint64_t)ioParams.lbasPerIo * ioParams.lbaSize;
+    // KV gives each in-flight key its own value_len slot; block gives each SQE
+    // an lbasPerIo * lbaSize transfer.
+    uint64_t xfer = kvMode ? (uint64_t)ioParams.kvValueLen
+                           : (uint64_t)ioParams.lbasPerIo * ioParams.lbaSize;
     uint64_t needed = (uint64_t)eff_batch * xfer;
     if (needed > nvmeConfig->bufferParams.bufferSize) {
       ROCXIO_LOG_ERROR("batch-size %u * "
@@ -2093,22 +3371,46 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   int quiesce_kmod_fd = -1;
   std::vector<std::pair<std::string, uint32_t>> quiesced_qids;
 
-  uint64_t xfer_size = (uint64_t)nvmeConfig->ioParams.lbasPerIo *
-                       nvmeConfig->ioParams.lbaSize;
-  constexpr uint32_t kMaxPrpListEntries = NVME_PAGE_SIZE / sizeof(uint64_t);
+  // KV transfers a value of kvValueLen bytes per command; block transfers
+  // lbasPerIo * lbaSize. The PRP pool must be sized from whichever applies, or
+  // a multi-page value gets a null PRP list on the device (memory fault).
+  uint64_t xfer_size = kvMode ? (uint64_t)ioParams.kvValueLen
+                              : (uint64_t)nvmeConfig->ioParams.lbasPerIo *
+                                  nvmeConfig->ioParams.lbaSize;
+  const uint32_t kEntriesPerPage = NVME_PAGE_SIZE / sizeof(uint64_t);
   uint32_t xfer_pages = (uint32_t)((xfer_size + NVME_PAGE_SIZE - 1) /
                                    NVME_PAGE_SIZE);
-  if (xfer_pages > kMaxPrpListEntries + 1) {
-    ROCXIO_LOG_ERROR("Transfer size %llu bytes (%u pages) "
-                     "exceeds single PRP list page limit "
-                     "(%u + 1 pages). Reduce --lbas-per-io.\n",
-                     (unsigned long long)xfer_size, xfer_pages,
-                     kMaxPrpListEntries);
+  // Pages described by the PRP list (everything beyond PRP1). 0 or 1 such pages
+  // need no list page (PRP1, or PRP1 + a direct PRP2).
+  uint32_t prp_list_entries = (xfer_pages > 1u) ? (xfer_pages - 1u) : 0u;
+  // Physical PRP-list pages needed, with chaining: each non-final list page
+  // spends one of its entriesPerPage slots on a chain pointer to the next page
+  // (so it carries entriesPerPage-1 data entries), the final page carries up
+  // to entriesPerPage. Capacity(L) = (L-1)*(entriesPerPage-1) + entriesPerPage.
+  uint32_t listPagesPerCmd = 0;
+  if (prp_list_entries >= 2u) {
+    listPagesPerCmd = 1u;
+    while ((uint64_t)(listPagesPerCmd - 1u) * (kEntriesPerPage - 1u) +
+             kEntriesPerPage <
+           prp_list_entries) {
+      listPagesPerCmd++;
+    }
+  }
+  // Bound PRP-pool memory. 128 list pages (chained) ~= up to ~256 MiB of value
+  // per command; the pool is sized to the *actual* listPagesPerCmd, so this is
+  // only a rejection threshold. 64 MiB needs 33 list pages.
+  const uint32_t kMaxListPagesPerCmd = 128u;
+  if (listPagesPerCmd > kMaxListPagesPerCmd) {
+    ROCXIO_LOG_ERROR(
+      "Transfer size %llu bytes (%u pages) needs %u PRP list "
+      "pages, exceeds max %u. Reduce --value-size/--lbas-per-io.\n",
+      (unsigned long long)xfer_size, xfer_pages, listPagesPerCmd,
+      kMaxListPagesPerCmd);
     return hipErrorInvalidValue;
   }
-  uint32_t prpEntriesPerCmd = (xfer_size > NVME_PAGE_SIZE)
-                                ? prpListEntriesPerPage()
-                                : 0;
+  // Reserve whole list pages per command so each slot is page-aligned and its
+  // pages can be chained by physical address.
+  uint32_t prpEntriesPerCmd = listPagesPerCmd * kEntriesPerPage;
   uint32_t prpStridePerCmd = prpEntriesPerCmd;
   uint32_t prpSlotsPerBatch = (nvmeConfig->ioParams.readIo != 0 &&
                                nvmeConfig->ioParams.writeIo != 0)
@@ -2204,6 +3506,57 @@ __host__ hipError_t run(XioEndpointConfig* config) {
                         "&& sudo reboot\n");
         return hipErrorNotSupported;
       }
+    }
+    // ---- Wavefront/batched KV: upload the key manifest to the device ----
+    // Only the cooperative path consumes kvKeysPacked; the serial path uses the
+    // inline kvKey[] packed above. Pack each key as
+    // NVME_KV_PACKED_WORDS_PER_KEY uint32 (16-byte LE image + length) and copy
+    // the array to device memory.
+    if (kvMode && nvmeConfig->ioParams.batchSize > 1) {
+      std::vector<uint32_t> packed((size_t)kvNumKeys *
+                                     NVME_KV_PACKED_WORDS_PER_KEY,
+                                   0);
+      auto packKey = [&](unsigned i, const std::string& k) {
+        uint32_t klen = (uint32_t)k.size();
+        if (klen > NVME_KV_KEY_MAX_LEN)
+          klen = NVME_KV_KEY_MAX_LEN;
+        uint8_t kb[NVME_KV_KEY_MAX_LEN] = {0};
+        memcpy(kb, k.data(), klen);
+        uint32_t* slot = packed.data() +
+                         (size_t)i * NVME_KV_PACKED_WORDS_PER_KEY;
+        memcpy(slot, kb, NVME_KV_KEY_MAX_LEN); // words 0..3 = LE key image
+        slot[4] = klen;                        // word 4 = key length
+      };
+      if (nvmeConfig->ioParams.kvKeys.empty()) {
+        packKey(0, nvmeConfig->ioParams.kvKey);
+      } else {
+        for (unsigned i = 0; i < kvNumKeys; i++) {
+          packKey(i, nvmeConfig->ioParams.kvKeys[i]);
+        }
+      }
+      size_t kvBytes = packed.size() * sizeof(uint32_t);
+      hipError_t kvErr = hipMalloc((void**)&kvKeysDev, kvBytes);
+      if (kvErr != hipSuccess || kvKeysDev == nullptr) {
+        ROCXIO_LOG_ERROR("Failed to allocate device KV key buffer "
+                         "(%zu bytes): %s\n",
+                         kvBytes, hipGetErrorString(kvErr));
+        result = hipErrorMemoryAllocation;
+        goto cleanup;
+      }
+      kvErr = hipMemcpy(kvKeysDev, packed.data(), kvBytes,
+                        hipMemcpyHostToDevice);
+      if (kvErr != hipSuccess) {
+        ROCXIO_LOG_ERROR("Failed to copy KV key manifest to device: %s\n",
+                         hipGetErrorString(kvErr));
+        result = kvErr;
+        goto cleanup;
+      }
+      ioParams.kvKeysPacked = kvKeysDev;
+      ioParams.kvNumKeys = kvNumKeys;
+      ROCXIO_LOG_INFO("Wavefront KV: %u key%s uploaded, value_len=%u, "
+                      "batch=%u\n",
+                      kvNumKeys, kvNumKeys > 1 ? "s" : "", ioParams.kvValueLen,
+                      effBatch);
     }
   }
 
@@ -2347,12 +3700,24 @@ __host__ hipError_t run(XioEndpointConfig* config) {
 
     if (prpPoolBytes > 0) {
       void* pool = nullptr;
-      hipError_t alloc_err = hipHostMalloc(&pool, prpPoolBytes,
-                                           hipHostMallocMapped);
-      if (alloc_err != hipSuccess || !pool) {
+      /* Use hipHostMalloc(hipHostMallocMapped) for the PRP pool so it is:
+       *   (a) GPU-accessible: the GPU kernel indexes prpListPool directly.
+       *   (b) pagemap-visible: getPhysAddr() returns the correct guest GPA
+       *       that SPDK uses for DMA (not the HIP VA, not a wrong HMM GPA).
+       * The emu_mode PLAIN redirect that used to corrupt pagemap GPAs was
+       * removed in b9c250b; hipHostMallocMapped now gives correct GPAs. */
+      bool pool_from_memalign = false;
+      hipError_t pool_err = hipHostMalloc(&pool, prpPoolBytes,
+                                          hipHostMallocMapped);
+      if (pool_err != hipSuccess || !pool) {
+        /* Fallback: posix_memalign + hipHostRegister (may fail on some GPUs) */
+        pool_from_memalign = (posix_memalign(&pool, NVME_PAGE_SIZE,
+                                             prpPoolBytes) == 0);
+      }
+      if (!pool) {
         ROCXIO_LOG_ERROR("Failed to allocate PRP list pool "
-                         "for queue %u: %s\n",
-                         qid, hipGetErrorString(alloc_err));
+                         "for queue %u\n",
+                         qid);
         result = hipErrorMemoryAllocation;
         goto cleanup;
       }
@@ -2360,7 +3725,10 @@ __host__ hipError_t run(XioEndpointConfig* config) {
         ROCXIO_LOG_ERROR("PRP list pool for queue %u is not "
                          "page-aligned\n",
                          qid);
-        (void)hipHostFree(pool);
+        if (pool_from_memalign)
+          free(pool);
+        else
+          (void)hipHostFree(pool);
         result = hipErrorInvalidValue;
         goto cleanup;
       }
@@ -2371,7 +3739,10 @@ __host__ hipError_t run(XioEndpointConfig* config) {
         ROCXIO_LOG_ERROR("Failed to get PRP pool phys addr "
                          "for queue %u\n",
                          qid);
-        (void)hipHostFree(pool);
+        if (pool_from_memalign)
+          free(pool);
+        else
+          (void)hipHostFree(pool);
         result = hipErrorInvalidValue;
         goto cleanup;
       }
@@ -2383,31 +3754,53 @@ __host__ hipError_t run(XioEndpointConfig* config) {
       }
 
       uint64_t* page_dmas = nullptr;
-      const uint32_t prp_dma_slots = effBatch * prpSlotsPerBatch;
-      hipError_t dmas_err = hipHostMalloc((void**)&page_dmas,
-                                          sizeof(*page_dmas) * prp_dma_slots,
-                                          hipHostMallocMapped);
-      if (dmas_err != hipSuccess || !page_dmas) {
+      const uint32_t prp_cmd_slots = effBatch * prpSlotsPerBatch;
+      // A command slot reserves listPagesPerCmd physically-distinct list pages;
+      // the device chains them by physical address, so record every page.
+      const uint32_t list_pages_per_cmd = (prpStridePerCmd > 0u)
+                                            ? (prpStridePerCmd /
+                                               kEntriesPerPage)
+                                            : 1u;
+      const uint32_t prp_dma_entries = prp_cmd_slots * list_pages_per_cmd;
+      // The GPU kernel reads this table (prpListPageDmas), so it has to be
+      // memory the GPU can reach.
+      if (hipHostMalloc(reinterpret_cast<void**>(&page_dmas),
+                        (size_t)prp_dma_entries * sizeof(*page_dmas),
+                        hipHostMallocMapped) != hipSuccess)
+        page_dmas = nullptr;
+      if (page_dmas)
+        memset(page_dmas, 0, (size_t)prp_dma_entries * sizeof(*page_dmas));
+      if (!page_dmas) {
         ROCXIO_LOG_ERROR("Failed to allocate PRP list DMA "
-                         "table for queue %u: %s\n",
-                         qid, hipGetErrorString(dmas_err));
-        (void)hipHostFree(pool);
+                         "table for queue %u\n",
+                         qid);
+        if (pool_from_memalign)
+          free(pool);
+        else
+          (void)hipHostFree(pool);
         result = hipErrorMemoryAllocation;
         goto cleanup;
       }
-      memset(page_dmas, 0, sizeof(*page_dmas) * prp_dma_slots);
-      for (uint32_t s = 0; s < prp_dma_slots; s++) {
-        uint8_t* slot = static_cast<uint8_t*>(pool) +
-                        (size_t)s * prpStridePerCmd * sizeof(uint64_t);
-        page_dmas[s] = getPhysAddr(slot);
-        if (!page_dmas[s] || (page_dmas[s] & (NVME_PAGE_SIZE - 1)) != 0) {
-          ROCXIO_LOG_ERROR("Failed to get PRP list page "
-                           "phys addr for queue %u slot %u\n",
-                           qid, s);
-          (void)hipHostFree(page_dmas);
-          (void)hipHostFree(pool);
-          result = hipErrorInvalidValue;
-          goto cleanup;
+      for (uint32_t s = 0; s < prp_cmd_slots; s++) {
+        for (uint32_t p = 0; p < list_pages_per_cmd; p++) {
+          uint8_t* listPage = static_cast<uint8_t*>(pool) +
+                              ((size_t)s * prpStridePerCmd +
+                               (size_t)p * kEntriesPerPage) *
+                                sizeof(uint64_t);
+          uint64_t pa = getPhysAddr(listPage);
+          if (!pa || (pa & (NVME_PAGE_SIZE - 1)) != 0) {
+            ROCXIO_LOG_ERROR("Failed to get PRP list page "
+                             "phys addr for queue %u slot %u page %u\n",
+                             qid, s, p);
+            (void)hipHostFree(page_dmas);
+            if (pool_from_memalign)
+              free(pool);
+            else
+              (void)hipHostFree(pool);
+            result = hipErrorInvalidValue;
+            goto cleanup;
+          }
+          page_dmas[s * list_pages_per_cmd + p] = pa;
         }
       }
       void* gpu_page_dmas = nullptr;
@@ -2422,7 +3815,8 @@ __host__ hipError_t run(XioEndpointConfig* config) {
       prpPools[q].pageDmasGpu = static_cast<uint64_t*>(gpu_page_dmas);
       prpPools[q].dma = pool_dma;
       prpPools[q].size = prpPoolBytes;
-      prpPools[q].hipAllocated = true;
+      /* pool_from_memalign: use free() not hipHostFree() on teardown */
+      prpPools[q].hipAllocated = !pool_from_memalign;
 
       ROCXIO_LOG_INFO("  PRP pool queue %u: virt=%p "
                       "gpu=%p phys=0x%016llx (%zu bytes, "
@@ -2453,6 +3847,28 @@ __host__ hipError_t run(XioEndpointConfig* config) {
     qDoorbellParams.shadowBufferVirt = shadowBufferVirt;
     qDoorbellParams.nvmeBar0Gpu = target.bar0Gpu;
     qDoorbellParams.usePciMmioBridge = usePciMmioBridge;
+    qDoorbellParams.relayRing = nullptr;
+    qDoorbellParams.relayHead = nullptr;
+    qDoorbellParams.relayTail = nullptr;
+
+    // Allocate CPU relay ring when pci-mmio-bridge is active.  GPU kernel
+    // stores (flat_store via rocjitsu) don't reach the memfd that QEMU polls;
+    // the relay ring lets the GPU post requests for the CPU to write using
+    // normal CPU stores which DO update the memfd immediately.
+    if (usePciMmioBridge) {
+      auto* relay = static_cast<nvme_ep::nvmePendingRelay*>(
+        std::aligned_alloc(64, NVME_RELAY_DEPTH *
+                                 sizeof(nvme_ep::nvmePendingRelay)));
+      auto* head = new uint32_t(0);
+      auto* tail = new uint32_t(0);
+      if (relay && head && tail) {
+        memset(relay, 0, NVME_RELAY_DEPTH * sizeof(nvme_ep::nvmePendingRelay));
+        qDoorbellParams.relayRing = relay;
+        qDoorbellParams.relayHead = head;
+        qDoorbellParams.relayTail = tail;
+        ROCXIO_LOG_INFO("CPU relay ring allocated for queue %u\n", qid);
+      }
+    }
 
     nvme_ep::nvmeBufferParams qBufParams = {};
     qBufParams.readBuffer = readBufs[q].gpuPtr
@@ -2475,6 +3891,9 @@ __host__ hipError_t run(XioEndpointConfig* config) {
     qBufParams.prpListPoolDma = prpPools[q].dma;
     qBufParams.prpEntriesPerCmd = prpStridePerCmd;
     qBufParams.prpSlotsPerBatch = prpSlotsPerBatch;
+    qBufParams.prpListPagesPerCmd = (prpStridePerCmd > 0u)
+                                      ? (prpStridePerCmd / kEntriesPerPage)
+                                      : 1u;
 
     XioEndpointConfig kernelConfig = *config;
     kernelConfig.endpointConfig = nullptr;
@@ -2487,6 +3906,35 @@ __host__ hipError_t run(XioEndpointConfig* config) {
     }
     if (useLessTiming) {
       kernelConfig.timingStats = perQueueStats[q];
+    }
+
+    /* Translate timing buffer CPU VAs to GPU-accessible VAs.
+     * hipHostMallocMapped pointers may not be GPU-accessible at the CPU VA
+     * on GPUs with a separate address space (e.g. gfx1250 on rocjitsu).
+     * hipHostGetDevicePointer returns the correct GPU VA; fall back to the
+     * CPU VA if not registered with HIP (e.g. forcedLessTiming path). */
+    if (kernelConfig.startTimes) {
+      void* gpu_va = nullptr;
+      if (hipHostGetDevicePointer(&gpu_va, kernelConfig.startTimes, 0) ==
+            hipSuccess &&
+          gpu_va)
+        kernelConfig.startTimes =
+          reinterpret_cast<decltype(kernelConfig.startTimes)>(gpu_va);
+    }
+    if (kernelConfig.endTimes) {
+      void* gpu_va = nullptr;
+      if (hipHostGetDevicePointer(&gpu_va, kernelConfig.endTimes, 0) ==
+            hipSuccess &&
+          gpu_va)
+        kernelConfig.endTimes =
+          reinterpret_cast<decltype(kernelConfig.endTimes)>(gpu_va);
+    }
+    if (kernelConfig.timingStats) {
+      void* gpu_va = nullptr;
+      if (hipHostGetDevicePointer(&gpu_va, kernelConfig.timingStats, 0) ==
+            hipSuccess &&
+          gpu_va)
+        kernelConfig.timingStats = static_cast<XioTimingStats*>(gpu_va);
     }
 
     auto failMissingKernelArg = [&](const char* arg_name) -> bool {
@@ -2578,6 +4026,114 @@ __host__ hipError_t run(XioEndpointConfig* config) {
 
   // All allocation is done; no further implicit device sync can occur between
   // launches, so the lanes now actually run concurrently.
+  // CPU-side NVMe I/O path for pci-mmio-bridge (rocjitsu emulated GPU).
+  // rocjitsu's deferred store model means GPU ring writes only flush to the
+  // guest memfd after kernel exit.  The persistent kernel would stall waiting
+  // for CQEs that QEMU cannot see.  Instead the CPU writes SQEs and rings the
+  // SQ doorbell via the kmod relay; it then polls the CQ until the NVMe device
+  // posts a completion and rings the CQ head doorbell.
+  if (numLanes == 1 && pendingDoorbell[0].usePciMmioBridge &&
+      pendingDoorbell[0].shadowBufferVirt != nullptr) {
+    result = [&]() -> hipError_t {
+      const nvmeIoParams& io = targetIoParams[lanes[0].target];
+      const nvmeDoorbellParams& db = pendingDoorbell[0];
+      const nvmeBufferParams& bp = pendingBufParams[0];
+      const XioEndpointConfig& cfg = pendingKernelConfig[0];
+      const uint32_t qsize = (uint32_t)io.queueSize;
+      const int num_ops = (io.readIo > 0) ? (int)io.readIo : (int)io.writeIo;
+
+      uint32_t sq_tail = 0;
+      uint32_t cq_head = 0;
+      uint8_t expected_phase = 1;
+
+      // CPU-side SQ base pointer (posix_memalign → guest RAM → memfd-backed)
+      // CPU writes go directly to guest physical pages that QEMU DMA-reads.
+      auto* sq_cpu = static_cast<nvme_ep::sqeType*>(cfg.submissionQueue);
+      auto* cq_cpu = static_cast<volatile nvme_ep::cqeType*>(
+        cfg.completionQueue);
+
+      const bool is_kv = (io.kvOpcode != 0);
+
+      for (int op = 0; op < num_ops; op++) {
+        // Write SQE from CPU thread (not GPU kernel).
+        // CPU stores go to guest RAM (memfd-backed posix_memalign memory).
+        // QEMU's NVMe device DMA-reads the SQE from those pages immediately.
+        nvme_ep::sqeType sqe = {};
+        sqe.nsid = io.nsid;
+        sqe.command_id = (uint16_t)(sq_tail & 0xFFFFu);
+
+        if (is_kv) {
+          // KV store (0x81) or retrieve (0x82): build KV-specific SQE.
+          sqe.opcode = io.kvOpcode;
+          const uint32_t value_len = (uint32_t)io.kvValueLen;
+          kvSqeSetup(&sqe, io.kvKey, io.kvKeyLen, value_len);
+          if (io.kvOpcode == nvme_kv_cmd_store && bp.writeBufferDma)
+            sqe.dptr.prp.prp1 = bp.writeBufferDma;
+          else if (io.kvOpcode != nvme_kv_cmd_store && bp.readBufferDma)
+            sqe.dptr.prp.prp1 = bp.readBufferDma;
+        } else {
+          // LBA read
+          sqe.opcode = 0x02;
+          const uint64_t slba = (uint64_t)io.baseLba +
+                                (uint64_t)sq_tail * (uint64_t)io.lbasPerIo;
+          nvme_ep::sqeSetup(&sqe, slba, io.lbasPerIo);
+          if (bp.readBufferDma)
+            sqe.dptr.prp.prp1 = bp.readBufferDma;
+        }
+        sq_cpu[sq_tail % qsize] = sqe;
+        __sync_synchronize(); // CPU fence before ring command
+        sq_tail++;
+
+        // Write ring command from CPU — CPU store goes to guest RAM that kmod
+        // reads.
+        genPciMmioBridgeCmd(db.shadowBufferVirt, (uint16_t)db.nvmeTargetBdf, 0,
+                            db.doorbellOffset, (uint64_t)sq_tail,
+                            PCI_MMIO_BRIDGE_CMD_WRITE, 4);
+        __sync_synchronize();
+
+        // CPU polls CQ until kmod-relayed NVMe CQE arrives (max 10s).
+        bool got_cqe = false;
+        for (int w = 0; w < 10000; w++) {
+          usleep(1000); // 1ms
+          if ((cq_cpu[cq_head % qsize].status & 0x1u) == expected_phase) {
+            got_cqe = true;
+            break;
+          }
+        }
+        if (!got_cqe) {
+          ROCXIO_LOG_ERROR("CQE timeout on op %d (10s)\n", op);
+          return hipErrorUnknown;
+        }
+        // Clear the consumed CQE slot to avoid stale phase bits on next run.
+        cq_cpu[cq_head % qsize].status = 0;
+        cq_head++;
+        if (cq_head % qsize == 0)
+          expected_phase ^= 1;
+
+        // CPU writes CQ head doorbell via kmod relay ring.
+        genPciMmioBridgeCmd(db.shadowBufferVirt, (uint16_t)db.nvmeTargetBdf, 0,
+                            db.doorbellOffset + nvme_ep::doorBellStride,
+                            (uint64_t)cq_head, PCI_MMIO_BRIDGE_CMD_WRITE, 4);
+        __sync_synchronize();
+      }
+      return hipSuccess;
+    }();
+    launchedLanes = 1;
+    // One-shot path complete.  Clean up relay and return directly — no
+    // normal kernel launch, sync, or verify needed.
+    stopKmodNvmeRelay();
+    if (nvmeConfig->doorbellParams.usePciMmioBridge && shadow_virt) {
+      writeBridgeOverrideGpa(nvmeConfig->doorbellParams.mmioBridgeBdf, 0);
+      free(shadow_virt); // posix_memalign, not hipHostMalloc
+      shadow_virt = nullptr;
+    }
+    for (size_t qi = 0; qi < numLanes; qi++) {
+      freeGpuAccessibleBuffer(&readBufs[qi]);
+      freeGpuAccessibleBuffer(&writeBufs[qi]);
+    }
+    return result;
+  }
+
   for (size_t q = 0; q < numLanes; q++) {
     const uint16_t qid = lanes[q].queueId;
 
@@ -2588,10 +4144,61 @@ __host__ hipError_t run(XioEndpointConfig* config) {
 
     (void)xio::clearHipLaunchError("nvme-ep", "gpuKernel", qid);
 
-    hipLaunchKernelGGL(nvme_ep::gpuKernel, dim3(1), dim3(kernelThreads),
-                       dynShmemBytes, streams[q], pendingKernelConfig[q],
-                       targetIoParams[lanes[q].target], pendingDoorbell[q],
-                       pendingBufParams[q]);
+    if (nvmeConfig->ioParams.oneShot) {
+      /* One-shot mode: write N SQEs, ring SQ doorbell, pause, ring CQ doorbell,
+       * exit.  Use hipDeviceSynchronize() after; check SMART for completions.
+       */
+      const nvmeIoParams& io = targetIoParams[lanes[q].target];
+      const uint32_t N = (io.readIo > 0) ? (uint32_t)io.readIo
+                                         : (uint32_t)io.writeIo;
+      volatile nvme_ep::sqeType* sq_base =
+        reinterpret_cast<volatile nvme_ep::sqeType*>(
+          pendingKernelConfig[q].submissionQueue);
+      fprintf(stderr,
+              "one-shot launch: N=%u nsid=%u lbasPerIo=%u "
+              "readBufferDma=0x%llx baseLba=%llu\n",
+              N, io.nsid, io.lbasPerIo,
+              (unsigned long long)pendingBufParams[q].readBufferDma,
+              (unsigned long long)io.baseLba);
+      fprintf(stderr,
+              "  sq_base=%p queueSize=%u "
+              "sq_base[0] before launch: opc=0x%02x nsid=%u\n",
+              (void*)sq_base, io.queueSize,
+              ((nvme_ep::sqeType*)sq_base)[0].opcode,
+              ((nvme_ep::sqeType*)sq_base)[0].nsid);
+      hipLaunchKernelGGL(nvme_ep::gpuKernelOneShot, dim3(1), dim3(1), 0,
+                         streams[q], io, pendingDoorbell[q],
+                         pendingBufParams[q], sq_base, (uint32_t)io.queueSize,
+                         N);
+    } else {
+      ROCXIO_LOG_DEBUG("gpuKernel ptrs q%u: sq=%p cq=%p start=%p end=%p "
+                       "timing=%p substep=%p stop=%p bar0=%p shadow=%p "
+                       "relay=%p/%p/%p rd=%p wr=%p rdPages=%p wrPages=%p "
+                       "prpPool=%p prpDmas=%p kvKeys=%p\n",
+                       qid, (void*)pendingKernelConfig[q].submissionQueue,
+                       (void*)pendingKernelConfig[q].completionQueue,
+                       (void*)pendingKernelConfig[q].startTimes,
+                       (void*)pendingKernelConfig[q].endTimes,
+                       (void*)pendingKernelConfig[q].timingStats,
+                       (void*)pendingKernelConfig[q].substepStats,
+                       (void*)pendingKernelConfig[q].stopRequested,
+                       pendingDoorbell[q].nvmeBar0Gpu,
+                       pendingDoorbell[q].shadowBufferVirt,
+                       (void*)pendingDoorbell[q].relayRing,
+                       (void*)pendingDoorbell[q].relayHead,
+                       (void*)pendingDoorbell[q].relayTail,
+                       (void*)pendingBufParams[q].readBuffer,
+                       (void*)pendingBufParams[q].writeBuffer,
+                       (void*)pendingBufParams[q].readPagePhysAddrs,
+                       (void*)pendingBufParams[q].writePagePhysAddrs,
+                       (void*)pendingBufParams[q].prpListPool,
+                       (void*)pendingBufParams[q].prpListPageDmas,
+                       (void*)targetIoParams[lanes[q].target].kvKeysPacked);
+      hipLaunchKernelGGL(nvme_ep::gpuKernel, dim3(1), dim3(kernelThreads),
+                         dynShmemBytes, streams[q], pendingKernelConfig[q],
+                         targetIoParams[lanes[q].target], pendingDoorbell[q],
+                         pendingBufParams[q]);
+    }
 
     hipError_t launchErr = xio::checkHipLaunchError("nvme-ep", "gpuKernel", qid,
                                                     1, kernelThreads,
@@ -2607,14 +4214,81 @@ __host__ hipError_t run(XioEndpointConfig* config) {
                   numLanes > 1 ? "s" : "", numTargets,
                   numTargets > 1 ? "s" : "");
 
-  // Wait for all GPU kernels to complete.  Stream-specific sync gives a
-  // precise queue id in multi-queue mode while preserving default-stream
-  // behavior for the single-queue path.
-  for (size_t q = 0; q < numLanes; q++) {
-    result = xio::syncHipKernel("nvme-ep", "gpuKernel", lanes[q].queueId,
-                                streams[q]);
-    if (result != hipSuccess) {
-      goto cleanup;
+  // Start CPU relay threads for queues that use the pci-mmio-bridge relay.
+  // Each thread drains the relayRing posted by the GPU kernel and writes the
+  // doorbell to the bridge ring using CPU stores (immediately visible to QEMU).
+  {
+    std::vector<std::thread> relayThreads(numLanes);
+    std::vector<std::atomic<bool>> relayStop(numLanes);
+    for (size_t q = 0; q < numLanes; q++) {
+      relayStop[q].store(false);
+      if (!pendingDoorbell[q].relayRing)
+        continue;
+      auto* ring = pendingDoorbell[q].relayRing;
+      auto* head = pendingDoorbell[q].relayHead;
+      auto* tail = pendingDoorbell[q].relayTail;
+      auto* sbuf = pendingDoorbell[q].shadowBufferVirt;
+      uint32_t bdf = pendingDoorbell[q].nvmeTargetBdf;
+      relayThreads[q] = std::thread([ring, head, tail, sbuf, bdf, &relayStop,
+                                     q]() {
+        while (!relayStop[q].load(std::memory_order_relaxed)) {
+          uint32_t h = *head;
+          uint32_t t = __atomic_load_n(tail, __ATOMIC_ACQUIRE);
+          if (h == t) {
+            sched_yield();
+            continue;
+          }
+          uint32_t slot = h % NVME_RELAY_DEPTH;
+          volatile nvme_ep::nvmePendingRelay* r = &ring[slot];
+          // Wait for GPU to fill this slot
+          while (__atomic_load_n((const uint32_t*)&r->ready,
+                                 __ATOMIC_ACQUIRE) == 0u) {
+            if (relayStop[q].load(std::memory_order_relaxed))
+              return;
+            sched_yield();
+          }
+          // CPU store to bridge ring — immediately reaches QEMU's
+          // address_space_read
+          genPciMmioBridgeCmd(sbuf, (uint16_t)bdf, 0, r->offset,
+                              (uint64_t)r->value, PCI_MMIO_BRIDGE_CMD_WRITE, 4);
+          // Acknowledge: clear ready so GPU can reuse the slot
+          __atomic_store_n((uint32_t*)&r->ready, 0u, __ATOMIC_RELEASE);
+          *head = h + 1u;
+        }
+      });
+    }
+
+    // Wait for all GPU kernels to complete, then stop relay threads.
+    for (size_t q = 0; q < numLanes; q++) {
+      result = xio::syncHipKernel("nvme-ep", "gpuKernel", lanes[q].queueId,
+                                  streams[q]);
+      relayStop[q].store(true, std::memory_order_relaxed);
+      if (relayThreads[q].joinable())
+        relayThreads[q].join();
+      if (result != hipSuccess)
+        goto cleanup;
+
+      if (nvmeConfig->ioParams.oneShot) {
+        /* Print SQE contents so we can see what the GPU wrote */
+        auto* sq = static_cast<nvme_ep::sqeType*>(
+          pendingKernelConfig[q].submissionQueue);
+        const nvmeIoParams& io2 = targetIoParams[lanes[q].target];
+        const uint32_t N2 = (io2.readIo > 0) ? (uint32_t)io2.readIo
+                                             : (uint32_t)io2.writeIo;
+        fprintf(stderr, "one-shot SQ dump (N=%u):\n", N2);
+        for (uint32_t i = 0; i < N2; i++) {
+          const auto& s = sq[i % io2.queueSize];
+          fprintf(stderr,
+                  "  SQE[%u]: opc=0x%02x cid=%u nsid=%u "
+                  "prp1=0x%llx cdw10=0x%x cdw12=0x%x\n",
+                  i, s.opcode, s.command_id, s.nsid,
+                  (unsigned long long)s.dptr.prp.prp1, s.cdw10, s.cdw12);
+        }
+        fprintf(stderr, "  doorbell addr (nvmeBar0Gpu): %p\n",
+                pendingDoorbell[q].nvmeBar0Gpu);
+        fprintf(stderr, "  doorbell offset: 0x%x\n",
+                pendingDoorbell[q].doorbellOffset);
+      }
     }
   }
 
@@ -2629,8 +4303,11 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   // beyond that region were never populated by NVMe and would
   // produce false mismatches.
   if (result == hipSuccess && nvmeConfig->verify &&
-      nvmeConfig->ioParams.readIo > 0 && nvmeConfig->ioParams.writeIo > 0) {
-    uint64_t xfer = (uint64_t)ioParams.lbasPerIo * ioParams.lbaSize;
+      (kvMode ? nvmeConfig->ioParams.kvOp == "retrieve"
+              : (nvmeConfig->ioParams.readIo > 0 &&
+                 nvmeConfig->ioParams.writeIo > 0))) {
+    uint64_t xfer = kvMode ? (uint64_t)ioParams.kvValueLen
+                           : (uint64_t)ioParams.lbasPerIo * ioParams.lbaSize;
     size_t verifyBytes = (size_t)(effBatch * xfer);
     if (verifyBytes > nvmeConfig->bufferParams.bufferSize)
       verifyBytes = nvmeConfig->bufferParams.bufferSize;
@@ -2732,6 +4409,11 @@ __host__ hipError_t run(XioEndpointConfig* config) {
       if (perQueueStats[q])
         completed += perQueueStats[q]->count;
     }
+    // A single lane with no caller-supplied stats hands its per-queue stats
+    // to config->timingStats above, leaving perQueueStats[0] null.
+    if (numLanes == 1 && perQueueStats[0] == nullptr &&
+        config->timingStats != nullptr)
+      completed = config->timingStats->count;
     if (expected > 0 && completed < expected) {
       ROCXIO_LOG_ERROR("Only %llu of %llu requested I/Os completed "
                        "(memory mode %u). The run did not do the work it "
@@ -2759,6 +4441,13 @@ cleanup:
                         qid, hipGetErrorString(sync_err), sync_err);
       }
     }
+  }
+
+  // The device-side KV key manifest (wavefront KV only). Every kernel that
+  // read it has been synchronised by now, on either path here.
+  if (kvKeysDev != nullptr) {
+    (void)hipFree(kvKeysDev);
+    kvKeysDev = nullptr;
   }
 
   // ---- Cleanup: delete successfully created NVMe queues ----
@@ -2819,8 +4508,11 @@ cleanup:
     if (prpPools[q].pageDmas) {
       (void)hipHostFree(prpPools[q].pageDmas);
     }
-    if (prpPools[q].ptr && prpPools[q].hipAllocated) {
-      (void)hipHostFree(prpPools[q].ptr);
+    if (prpPools[q].ptr) {
+      if (prpPools[q].hipAllocated)
+        (void)hipHostFree(prpPools[q].ptr);
+      else
+        free(prpPools[q].ptr);
     }
   }
 
@@ -2840,6 +4532,19 @@ cleanup:
   for (size_t q = 0; q < numLanes; q++) {
     if (perQueueStats[q] != nullptr)
       xio::freeHostMemory(perQueueStats[q], XIO_HOST_MEM_MAPPED);
+  }
+
+  if (is_rocjitsu_shadow && shadow_virt) {
+    /* Zero the ring so QEMU sees producer_idx=0, then clear the override. */
+    auto* meta = static_cast<volatile struct pci_mmio_bridge_ring_meta*>(
+      shadow_virt);
+    meta->producer_idx = 0;
+    meta->consumer_idx = 0;
+    stopKmodNvmeRelay();
+    writeBridgeOverrideGpa(nvmeConfig->doorbellParams.mmioBridgeBdf, 0);
+    /* hipHostMalloc — no munmap, no munlock needed */
+    hipHostFree(shadow_virt);
+    shadow_virt = nullptr;
   }
 
   return result;
@@ -3376,37 +5081,31 @@ __host__ int createQueueCommands(int nvme_fd, uint16_t queue_id,
                   queue_id, queue_size, cmd.cdw10, cq_pc ? 1 : 0);
 
   ret = ioctlEintrSafe(nvme_fd, NVME_IOCTL_ADMIN_CMD, &cmd);
-  if (ret < 0) {
-    if (errno == EACCES || errno == EPERM) {
-      ROCXIO_LOG_ERROR("Failed to create completion queue: %s\n",
-                       strerror(errno));
-      ROCXIO_LOG_INFO("Note: CREATE_CQ IOCTL requires root permissions.\n");
-      ROCXIO_LOG_ERROR("Please ensure you have CAP_SYS_ADMIN capability or "
-                       "run with sudo.\n");
-    } else {
-      ROCXIO_LOG_ERROR("Failed to create completion queue: %s\n",
-                       strerror(errno));
+  // NVME_IOCTL_ADMIN_CMD returns 0 on NVMe success, a positive NVMe status
+  // code when the controller rejects the command, and a negative errno for
+  // system errors.  Only checking ret < 0 silently ignores controller
+  // rejections (e.g. SPDK refusing the physical address in PRP1).
+  if (ret != 0) {
+    if (ret < 0) {
+      if (errno == EACCES || errno == EPERM) {
+        ROCXIO_LOG_ERROR("Failed to create completion queue: %s\n",
+                         strerror(errno));
+        ROCXIO_LOG_INFO("Note: CREATE_CQ IOCTL requires root permissions.\n");
+        ROCXIO_LOG_ERROR("Please ensure you have CAP_SYS_ADMIN capability or "
+                         "run with sudo.\n");
+      } else {
+        ROCXIO_LOG_ERROR("Failed to create completion queue: %s\n",
+                         strerror(errno));
+      }
+      ROCXIO_LOG_ERROR("Cannot proceed - queue creation failed.\n");
+      return -errno;
     }
-    ROCXIO_LOG_ERROR("Cannot proceed - queue creation failed.\n");
-    return -errno;
-  }
-
-  // Check completion status
-  if (cmd.result & 0xFFFE) {
-    uint16_t status_field = cmd.result & 0xFFFF;
-    uint8_t sc = NVME_CQE_STATUS_SC(status_field);
-    uint8_t sct = NVME_CQE_STATUS_SCT(status_field);
-    ROCXIO_LOG_ERROR("CREATE_CQ failed with status code 0x%02x (SCT=%u)\n", sc,
-                     sct);
-    if (sc == NVME_SC_INVALID_FIELD) {
-      ROCXIO_LOG_ERROR("Invalid field in command (queue_id=%u, "
-                       "queue_size=%u)\n",
-                       queue_id, queue_size);
-    } else if (sc == NVME_SC_CAP_EXCEEDED) {
-      ROCXIO_LOG_ERROR("Queue size exceeds controller capabilities "
-                       "(queue_size=%u)\n",
-                       queue_size);
-    }
+    // ret > 0: NVMe status code from the controller
+    uint8_t sc = (uint8_t)((ret >> 1) & 0xFF);
+    uint8_t sct = (uint8_t)((ret >> 9) & 0x7);
+    ROCXIO_LOG_ERROR("CREATE_CQ rejected by controller: NVMe status "
+                     "0x%x (sc=0x%02x sct=0x%02x, queue_id=%u)\n",
+                     ret, sc, sct, queue_id);
     ROCXIO_LOG_ERROR("Cannot proceed - queue creation failed.\n");
     return -EIO;
   }
@@ -3437,14 +5136,23 @@ __host__ int createQueueCommands(int nvme_fd, uint16_t queue_id,
                   queue_id, queue_size, cmd.cdw10, cmd.cdw11, sq_pc ? 1 : 0);
 
   ret = ioctlEintrSafe(nvme_fd, NVME_IOCTL_ADMIN_CMD, &cmd);
-  if (ret < 0) {
-    ROCXIO_LOG_ERROR("Failed to create submission queue: %s\n",
-                     strerror(errno));
+  if (ret != 0) {
+    if (ret < 0) {
+      ROCXIO_LOG_ERROR("Failed to create submission queue: %s\n",
+                       strerror(errno));
+      ROCXIO_LOG_ERROR("Cannot proceed - queue creation failed.\n");
+      return -errno;
+    }
+    uint8_t sc = (uint8_t)((ret >> 1) & 0xFF);
+    uint8_t sct = (uint8_t)((ret >> 9) & 0x7);
+    ROCXIO_LOG_ERROR("CREATE_SQ rejected by controller: NVMe status "
+                     "0x%x (sc=0x%02x sct=0x%02x, queue_id=%u)\n",
+                     ret, sc, sct, queue_id);
     ROCXIO_LOG_ERROR("Cannot proceed - queue creation failed.\n");
-    return -errno;
+    return -EIO;
   }
 
-  // Check completion status
+  // Check completion status (DW0 command-specific result)
   if (cmd.result & 0xFFFE) {
     uint16_t status_field = cmd.result & 0xFFFF;
     uint8_t sc = NVME_CQE_STATUS_SC(status_field);
@@ -3549,6 +5257,16 @@ __host__ int createQueue(const char* nvme_device,
   ROCXIO_LOG_INFO("NVMe device %s detected as: %s.\n", nvme_device,
                   is_emulated ? "EMULATED" : "REAL");
 
+  // For vfio-user SPDK NVMe (is_emulated=true, VID=0x4e58) the contig DMA
+  // path (setupContigQueueForGpu -> dma_alloc_coherent + mmap) produces memory
+  // whose GPU pointer does not share physical pages with the host virtual
+  // address: the GPU writes SQEs to the wrong location and SPDK reads zeros.
+  // exportRegVramBuf (the VRAM/DMA-BUF path) fails for this BDF class.
+  // Instead, keep sq/cq in host memory (sq_is_device/cq_is_device remain
+  // false) and bypass the contig path — hipHostMalloc-backed memory obtained
+  // via setupQueueForGpu IS visible in pagemap and getPhysAddr() returns a
+  // correct GPA that the kprobe can inject into SPDK's CREATE_SQ/CQ PRP1.
+
   nvme_fd = openDeviceWithRetry(nvme_device, O_RDWR, "NVMe device", 5, 100);
   if (nvme_fd < 0) {
     ROCXIO_LOG_ERROR("Failed to open NVMe device %s: %s.\n", nvme_device,
@@ -3576,8 +5294,14 @@ __host__ int createQueue(const char* nvme_device,
   bool sq_multi_page = !sq_is_device && sq_size_bytes > NVME_PAGE_SIZE;
   bool cq_multi_page = !cq_is_device && cq_size_bytes > NVME_PAGE_SIZE;
 
-  // CQR=1 + multi-page: use contiguous DMA path
-  if (cqr && sq_multi_page) {
+  // CQR=1 + multi-page: use contiguous DMA path.
+  // Exception: emulated controllers (QEMU VID=0x1b36, SPDK vfio-user
+  // VID=0x4e58) cannot use dma_alloc_coherent-backed memory for GPU queues
+  // because the rocjitsu GPU emulator does not map that memory correctly via
+  // hipHostGetDevicePointer -- writes from the GPU kernel go to the wrong
+  // physical location, so SPDK reads zeros from the SQ.  Use hipHostMalloc
+  // (setupQueueForGpu) instead, which the rocjitsu GPU can write through.
+  if (cqr && sq_multi_page && !is_emulated) {
     ROCXIO_LOG_INFO("CQR=1: using contiguous DMA for "
                     "submission queue (%zu bytes)\n",
                     sq_size_bytes);
@@ -3599,7 +5323,7 @@ __host__ int createQueue(const char* nvme_device,
       goto cleanup;
   }
 
-  if (cqr && cq_multi_page) {
+  if (cqr && cq_multi_page && !is_emulated) {
     ROCXIO_LOG_INFO("CQR=1: using contiguous DMA for "
                     "completion queue (%zu bytes)\n",
                     cq_size_bytes);

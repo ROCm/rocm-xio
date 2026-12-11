@@ -173,7 +173,7 @@ public:
     (void)hipGetLastError();
     hipLaunchKernelGGL(nvme_ep::gpuKernelPersistent, dim3(1), dim3(1), 0,
                        stream_, ep, io, db, bp, state_.gpu, ring_.gpu, l_.depth,
-                       stopFlag_.gpu);
+                       stopFlag_.gpu, 1u);
     herr = hipGetLastError();
     if (herr != hipSuccess) {
       fprintf(stderr, "xio-spdk-io: gpuKernelPersistent launch: %s\n",
