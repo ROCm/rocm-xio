@@ -493,6 +493,37 @@ The GitHub Actions workflows run tests as follows:
 Hardware and sweep tests are not run in CI -- they require physical
 NIC and GPU hardware.
 
+Micro tests on an emulated GPU
+==============================
+
+``tests/micro`` holds 900 small GPU tests of the primitives the endpoints
+are built from: the queue and doorbell helpers of ``xio.h``, the data
+pattern, a GPU kernel driving NVMe queues, and two GPUs at once. They
+need no GPU, NIC or drive: the host needs Docker, Python 3 and
+``/dev/kvm``.
+
+The same binaries, compiled for the emulated GPU, run in two tiers. The
+``local`` tier runs them under the GPU emulator with no virtual machine
+and with its race detector on. The ``vm`` tier boots a kernel and an
+initramfs directly in a small virtual machine that has two emulated
+GPUs, two doorbell test devices and an emulated NVMe controller. Running
+both tiers takes about 12 seconds:
+
+.. code-block:: bash
+
+   tests/micro/import-guest-image.sh -t xio-micro-guest:20261202
+   tests/micro/xio-micro all --guest-image xio-micro-guest:20261202 \
+     --coverage
+
+The first command is needed once. The second builds the tests, runs both
+tiers and writes the results and a coverage report to
+``build-micro/results``.
+
+They are not CTest tests: they are compiled for the emulated GPU, not for
+the GPU of the build host. ``tests/micro/README.md`` describes the tiers,
+the test matrix, how to write a case, the coverage report and the known
+issues.
+
 VM-isolated testing
 ===================
 
