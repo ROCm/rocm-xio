@@ -1,0 +1,176 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# The micro tests: hundreds of small GPU tests of the primitives in xio.h,
+# compiled on the runner for the emulated gfx1250 and run twice. Once with
+# no VM, under rocjitsu's local mode, with its race detector on. Once in a
+# micro VM: a kernel and an initramfs booted directly by QEMU, with two
+# emulated GPUs and the vfu-doorbell ringee and ringer on vfio-user sockets,
+# and an NVMe controller.
+# tests/micro/README.md describes both, and tests/micro/xio-micro is the
+# whole job; it runs the same way on a workstation.
+#
+# qemu-tool-action is used to prepare the runner and nothing more. It
+# boots full guest images and waits for SSH; a micro VM has neither.
+
+name: test-micro
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+      - 'feat/**'
+    paths:
+      - 'src/include/**'
+      - 'src/common/**'
+      - 'src/endpoints/**'
+      - 'tests/micro/**'
+      - 'scripts/build/generate-endpoint-files.sh'
+      - 'scripts/build/extract-nvme-defines.sh'
+      - '.github/workflows/test-micro.yml'
+  # On main too, so a failure there is seen against the commit that
+  # caused it and the base cache is warm for the next pull request.
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/include/**'
+      - 'src/common/**'
+      - 'src/endpoints/**'
+      - 'tests/micro/**'
+      - 'scripts/build/generate-endpoint-files.sh'
+      - 'scripts/build/extract-nvme-defines.sh'
+      - '.github/workflows/test-micro.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The guest whose kernel and GPU modules the micro VM boots. A dated
+  # tag; move it with the images in tests/micro/xio-micro.
+  GUEST_REF: docker.io/sbates130272/qemu-tool-rocm-golden:20261202.gfa32148
+  # Where the tests are compiled. Built here from tests/micro/toolchain,
+  # 880 MB against the 9.5 GB of the vendor's dev image; point this at
+  # ubuntu-rocm-hip-slim once batesste-ci-images publishes it, and drop
+  # the two steps that make it.
+  TOOLCHAIN_IMAGE: xio-micro-toolchain:ci
+
+jobs:
+  test-micro:
+    name: Micro tests on the emulated GPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The toolchain image and the guest image together need more room
+      # than a hosted runner's root has free; /mnt has it. Before anything
+      # uses Docker.
+      - name: Move Docker's data to /mnt
+        run: |
+          sudo systemctl stop docker docker.socket
+          sudo mkdir -p /mnt/docker
+          cfg=/etc/docker/daemon.json
+          [ -s "$cfg" ] || echo '{}' | sudo tee "$cfg" > /dev/null
+          jq '."data-root" = "/mnt/docker"' "$cfg" > /tmp/daemon.json
+          sudo mv /tmp/daemon.json "$cfg"
+          sudo systemctl start docker
+
+      # /dev/kvm for this user, and oras and zstd for the guest image.
+      - name: Prepare the runner
+        uses: sbates130272/qemu-tool-action@4c7e1526645350846c299197082643eba4cde2a7 # v2.4.0
+        with:
+          operation: install
+          qemu-tool-version: 3.1.0
+
+      # Where the big files go. /mnt is the disk a hosted runner has
+      # room on; both caches below are written here.
+      - name: Make room
+        run: |
+          sudo mkdir -p /mnt/xio-micro
+          sudo chown "$USER" /mnt/xio-micro
+
+      # Cached as an image, not rebuilt each time: the build reaches
+      # AMD's package repository, and a test lane should not fail when
+      # that is unreachable. The key is the recipe, which names the
+      # ROCm release.
+      - name: Restore the toolchain image
+        id: toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /mnt/xio-micro/toolchain.tar.zst
+          key: xio-micro-toolchain-${{ hashFiles('tests/micro/toolchain/Dockerfile') }}
+
+      - name: Build the toolchain image
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          docker build -t "$TOOLCHAIN_IMAGE" tests/micro/toolchain
+          docker save "$TOOLCHAIN_IMAGE" \
+            | zstd -T0 -3 -o /mnt/xio-micro/toolchain.tar.zst
+
+      - name: Save the toolchain image
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /mnt/xio-micro/toolchain.tar.zst
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - name: Load the toolchain image
+        if: steps.toolchain.outputs.cache-hit == 'true'
+        run: zstd -dc /mnt/xio-micro/toolchain.tar.zst | docker load
+
+      # The kernel, its GPU modules and BusyBox: 60 MB taken out of a
+      # 9 GB guest image, so kept between runs. The key has the tool in
+      # it, since the tool decides what the base holds.
+      - name: Restore the guest base
+        id: base
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-micro/base
+          key: xio-micro-base-${{ env.GUEST_REF }}-${{ hashFiles('tests/micro/xio-micro') }}
+
+      - name: Build the guest base
+        if: steps.base.outputs.cache-hit != 'true'
+        run: |
+          tests/micro/import-guest-image.sh -r "$GUEST_REF" \
+            -t xio-micro-guest:ci -w /mnt/xio-micro
+          tests/micro/xio-micro base --guest-image xio-micro-guest:ci
+          docker rmi xio-micro-guest:ci
+
+      # Saved here, not when the job ends: a run whose tests fail must not
+      # pay for the import again next time.
+      - name: Save the guest base
+        if: steps.base.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-micro/base
+          key: ${{ steps.base.outputs.cache-primary-key }}
+
+      - name: Build, run both tiers and report
+        run: |
+          tests/micro/xio-micro all --toolchain "$TOOLCHAIN_IMAGE" \
+            --coverage --fail-on-race
+
+      - name: Summarize
+        if: always()
+        run: |
+          if [ -f build-micro/results/report.md ]; then
+            cat build-micro/results/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-micro-results
+          path: build-micro/results
+          if-no-files-found: ignore
