@@ -245,7 +245,7 @@ private:
 
   void modify_qp_reset_to_init();
   void modify_qp_init_to_rtr(const DestInfo& remote);
-  void modify_qp_rtr_to_rts();
+  void modify_qp_rtr_to_rts(int sq_psn);
 
   int ibv_mtu_to_int(enum ibv_mtu mtu);
 
