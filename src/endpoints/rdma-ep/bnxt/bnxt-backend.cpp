@@ -161,7 +161,10 @@ static void create_one_cq(bnxt_host_cq* hcq, struct ibv_context* ctx,
 }
 
 void Backend::bnxt_create_cqs(int cqe) {
-  int dmabuf = ibv.is_dmabuf_supported();
+  /* D8-b: confirmed-SUPPORTED only - while UNDECIDED, bnxt keeps today's
+   * non-dmabuf CQ umem path (its umem-reg refusal has no fallback, and
+   * bnxt cannot be validated in-lane). */
+  int dmabuf = ibv.is_dmabuf_confirmed();
 
   static constexpr int BNXT_MIN_CQ_DEPTH = 256;
   if (cqe < BNXT_MIN_CQ_DEPTH)
