@@ -59,6 +59,15 @@ xio_add_test(
     ${CMAKE_SOURCE_DIR}/src/endpoints/rdma-ep/bnxt
 )
 
+# DMA-BUF verdict helpers (CPU-only; src/common and tests/unit/common are
+# on the include path automatically via xio_add_test)
+xio_add_test(
+  NAME test-dmabuf-verdict
+  SOURCE test-dmabuf-verdict.hip
+  LABELS unit rdma
+  TIMEOUT 30
+)
+
 # Hardware setup fixture (runs once before all
 # hardware tests via FIXTURES_REQUIRED)
 if(GDA_BNXT OR GDA_IONIC OR GDA_ERNIC)

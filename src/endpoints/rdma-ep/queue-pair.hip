@@ -8,6 +8,8 @@
  * field. Each vendor implementation is in its own subdirectory.
  */
 
+#include <stdexcept>
+
 #include <hip/hip_runtime.h>
 
 #include "ibv-wrapper.hpp"
@@ -54,6 +56,31 @@ QueuePair::QueuePair(struct ibv_pd* pd, Provider provider)
   mr_nonfetching_atomic_ = ibv.reg_mr(pd, nonfetching_atomic_, 8, access);
   mr_fetching_atomic_ = ibv.reg_mr(pd, fetching_atomic_,
                                    8 * FETCHING_ATOMIC_CNT, access);
+  if (!mr_nonfetching_atomic_ || !mr_fetching_atomic_) {
+    /* Fail loudly and early instead of dereferencing null lkey pointers in
+     * the provider switch below (the crash this replaces was a segfault at
+     * offset 0x24). Registration fails when dma-buf export is unavailable
+     * AND plain reg_mr rejects GPU pointers, or the provider refuses.
+     * Release everything allocated/registered so far (D2, R6-V6 ordering:
+     * dereg BEFORE free - a live MR over freed VRAM would leak its map fd;
+     * null the members for any future catch-and-recover boundary; the
+     * destructor never runs for a throwing constructor). */
+    if (mr_nonfetching_atomic_)
+      ibv.dereg_mr(mr_nonfetching_atomic_);
+    if (mr_fetching_atomic_)
+      ibv.dereg_mr(mr_fetching_atomic_);
+    if (nonfetching_atomic_)
+      xio::freeDeviceMemory(nonfetching_atomic_, XIO_DEVICE_MEM_HIP);
+    if (fetching_atomic_)
+      xio::freeDeviceMemory(fetching_atomic_, XIO_DEVICE_MEM_HIP);
+    mr_nonfetching_atomic_ = nullptr;
+    mr_fetching_atomic_ = nullptr;
+    nonfetching_atomic_ = nullptr;
+    fetching_atomic_ = nullptr;
+    throw std::runtime_error(
+      "rdma_ep: QueuePair MR registration failed - dma-buf export or the "
+      "provider rejected the GPU memory; see ibv-wrapper exportDmabuf logs");
+  }
 
   switch (provider) {
 #if defined(GDA_BNXT)

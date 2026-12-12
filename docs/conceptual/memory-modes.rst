@@ -224,8 +224,12 @@ flags) at **three call sites**, all routed through the centralized
 
 - ``src/common/ibv-wrapper.cpp`` -- ``IBVWrapper::reg_mr()`` exports
    GPU memory as dmabuf, then calls ``ibv_reg_dmabuf_mr`` for RDMA MR
-   registration. Used for GPU atomic buffers only, not the main data
-   path.
+   registration. Used for GPU atomic buffers and, via the
+   ``register_data_buffer()`` fallback, for main data buffers. Support is
+   confirmed by the kernel-config fast path or, when that is inconclusive
+   (kernels >= 7.1 removed ``CONFIG_DMABUF_MOVE_NOTIFY`` because the
+   feature is always built in), by attempting registration once and
+   latching the outcome.
 
 - ``src/common/xio-common.hip`` -- ``exportRegVramBuf()`` exports
    VRAM for NVMe physical address resolution via the kernel module
