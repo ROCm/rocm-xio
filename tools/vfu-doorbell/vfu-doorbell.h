@@ -129,7 +129,11 @@ struct vfu_db_log_entry {
 /* BAR0 is one page. Program the job registers, then write 1 to GO. */
 #define VFU_DB_R_BAR_SIZE VFU_DB_PAGE
 #define VFU_DB_R_MAGIC_VALUE 0x47524244u /* "DBRG" */
-#define VFU_DB_R_VERSION_VALUE 1u
+/* The version of this register map; a change to the layout or to what a
+ * value means is a new one. 1 was the map of the builds made before this
+ * tool was merged, whose VFU_DB_MODE_* were MMIO 0, SHM 1 and SGL 2: a
+ * guest of this map asking such a server for SGL got MMIO, and ENOSYS. */
+#define VFU_DB_R_VERSION_VALUE 2u
 
 #define VFU_DB_R_MAGIC 0x000u
 #define VFU_DB_R_VERSION 0x004u

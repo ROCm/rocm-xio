@@ -221,16 +221,45 @@ static void wrw(const struct dev* d, uint64_t off, unsigned width, uint64_t v) {
   }
 }
 
+/* The server decides the register map and this tool is compiled against one
+ * header. Both devices have the magic at 0 and the map version at 4; a server
+ * of another version would be driven by offsets and values that are guesses. */
+static bool map_ok(const struct dev* d, const char* what, uint32_t magic,
+                   uint32_t version) {
+  uint32_t got_magic = rd32(d, VFU_DB_RE_MAGIC);
+  uint32_t got_version = rd32(d, VFU_DB_RE_VERSION);
+  if (got_magic != magic) {
+    fprintf(stderr, "vfu-ring: the %s at %s has magic 0x%08x, not 0x%08x\n",
+            what, d->bdf, got_magic, magic);
+    return false;
+  }
+  if (got_version != version) {
+    fprintf(stderr,
+            "vfu-ring: the %s at %s reports register map version %u, and this "
+            "tool is built for %u: use a vfu-ring and a vfu-doorbell of one "
+            "commit\n",
+            what, d->bdf, got_version, version);
+    return false;
+  }
+  return true;
+}
+
 static bool need_ringee(void) {
-  if (!ringee.present)
+  if (!ringee.present) {
     fprintf(stderr, "vfu-ring: no vfu-doorbell ringee device found\n");
-  return ringee.present;
+    return false;
+  }
+  return map_ok(&ringee, "ringee", VFU_DB_RE_MAGIC_VALUE,
+                VFU_DB_RE_VERSION_VALUE);
 }
 
 static bool need_ringer(void) {
-  if (!ringer.present)
+  if (!ringer.present) {
     fprintf(stderr, "vfu-ring: no vfu-doorbell ringer device found\n");
-  return ringer.present;
+    return false;
+  }
+  return map_ok(&ringer, "ringer", VFU_DB_R_MAGIC_VALUE,
+                VFU_DB_R_VERSION_VALUE);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -930,9 +959,9 @@ static void print_region(unsigned r, const struct region_cfg* c) {
 
 static int cmd_info(void) {
   if (ringee.present) {
-    printf("ringee: %s BAR0 gpa=0x%llx size=0x%zx magic=0x%08x\n", ringee.bdf,
-           (unsigned long long)ringee.gpa, ringee.size,
-           rd32(&ringee, VFU_DB_RE_MAGIC));
+    printf("ringee: %s BAR0 gpa=0x%llx size=0x%zx magic=0x%08x version=%u\n",
+           ringee.bdf, (unsigned long long)ringee.gpa, ringee.size,
+           rd32(&ringee, VFU_DB_RE_MAGIC), rd32(&ringee, VFU_DB_RE_VERSION));
     printf("  total writes=%llu bad=%llu logged=%llu\n",
            (unsigned long long)rd64(&ringee, VFU_DB_RE_TOTAL_WRITES),
            (unsigned long long)rd64(&ringee, VFU_DB_RE_TOTAL_BAD),
@@ -947,9 +976,9 @@ static int cmd_info(void) {
     printf("ringee: not found\n");
   }
   if (ringer.present)
-    printf("ringer: %s BAR0 gpa=0x%llx size=0x%zx magic=0x%08x\n", ringer.bdf,
-           (unsigned long long)ringer.gpa, ringer.size,
-           rd32(&ringer, VFU_DB_R_MAGIC));
+    printf("ringer: %s BAR0 gpa=0x%llx size=0x%zx magic=0x%08x version=%u\n",
+           ringer.bdf, (unsigned long long)ringer.gpa, ringer.size,
+           rd32(&ringer, VFU_DB_R_MAGIC), rd32(&ringer, VFU_DB_R_VERSION));
   else
     printf("ringer: not found\n");
   return (ringee.present ? 0 : 1);
