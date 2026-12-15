@@ -523,6 +523,17 @@ public:
       why = "the ringer's magic register reads wrong";
       return false;
     }
+    /* As for the ringee: the server and this header must be of one map.
+     * What a mode number means has changed between two of them. */
+    uint32_t version = mmio_r32(bar_ + VFU_DB_R_VERSION);
+    if (version != VFU_DB_R_VERSION_VALUE) {
+      why = "the ringer reports register map version " +
+            std::to_string(version) + ", not " +
+            std::to_string(VFU_DB_R_VERSION_VALUE) +
+            ": the doorbell image and tools/vfu-doorbell/vfu-doorbell.h"
+            " are of different register maps";
+      return false;
+    }
     return true;
   }
 
