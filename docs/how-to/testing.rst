@@ -72,6 +72,7 @@ Label         Definition
 ``common``    Common library utilities
 ``scripts``   Shell-script syntax checks
 ``fixture``   CTest fixture (setup/teardown)
+``micro``     Emulated GPU in containers, no hardware
 ============  =========================================
 
 .. _HIP-capable GPU: https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html#supported-gpus
@@ -506,23 +507,30 @@ The same binaries, compiled for the emulated GPU, run in two tiers. The
 ``local`` tier runs them under the GPU emulator with no virtual machine
 and with its race detector on. The ``vm`` tier boots a kernel and an
 initramfs directly in a small virtual machine that has two emulated
-GPUs, two doorbell test devices and an emulated NVMe controller. Running
-both tiers takes about 12 seconds:
+GPUs, two doorbell test devices and an emulated NVMe controller.
+
+They are CTest tests with the label ``micro``, registered when
+``XIO_BUILD_MICRO_TESTS`` is on. They are compiled for the emulated GPU
+in a container, not by the build, so ``tests/micro`` also configures on
+its own, on a host that has no ROCm:
 
 .. code-block:: bash
 
    tests/micro/import-guest-image.sh -t xio-micro-guest:20261202
-   tests/micro/xio-micro all --guest-image xio-micro-guest:20261202 \
-     --coverage
+   cmake -S tests/micro -B build-micro/ctest \
+     -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:20261202 \
+     -DXIO_MICRO_COVERAGE=ON
+   ctest --test-dir build-micro/ctest -L micro -j 8 --output-on-failure
 
-The first command is needed once. The second builds the tests, runs both
-tiers and writes the results and a coverage report to
-``build-micro/results``.
+The first command is needed once. ``micro-setup`` builds the tests, each
+``micro-local-*`` test runs one set of cases in the ``local`` tier, each
+``micro-vm-*`` test runs the cases of one binary in a virtual machine of
+its own, and ``micro-report`` writes the results of all of them and a
+coverage report to ``build-micro/results``. ``-L micro-local`` and
+``-L micro-vm`` select a tier.
 
-They are not CTest tests: they are compiled for the emulated GPU, not for
-the GPU of the build host. ``tests/micro/README.md`` describes the tiers,
-the test matrix, how to write a case, the coverage report and the known
-issues.
+``tests/micro/README.md`` describes the tiers, the sets, the test matrix,
+how to write a case, the coverage report and the known issues.
 
 VM-isolated testing
 ===================

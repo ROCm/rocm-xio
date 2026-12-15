@@ -25,9 +25,15 @@ Steps, each a subcommand, in the order `all` runs them:
   run     one or both tiers; writes results and a JUnit file
   report  coverage and the summary, from the last run
 
-and one that `all` does not run:
+and two that `all` does not run:
 
+  setup   base, build and image, and the results of earlier sets removed:
+          what CTest runs once before the sets (tests/micro/CMakeLists.txt)
   clean   remove the containers a run that was killed left behind
+
+`run --set NAME` keeps its results apart, in results/sets/NAME, so that
+several runs, each a part of the tests, can go on at once; `report` then
+reports on all of them together.
 
 Everything runs in containers, so the host needs Docker, Python 3 and,
 for the vm tier, /dev/kvm. The toolchain image needs a ROCm with hipcc
@@ -1382,6 +1388,10 @@ def step_run(a):
                 "pass --no-shim")
     issues = None if a.known_issues == "none" else a.known_issues
     known = {t: load_known_issues(issues, t) for t in tiers}
+    if a.set:
+        # A directory of this set's own: the sets run side by side, and
+        # none may remove what another wrote.
+        a.results = a.results / "sets" / a.set
     step_clean(a)
     # Before the pool: every shard reads this, none should have to make it.
     a.rocjitsu = rocjitsu_facts(a)
@@ -1421,6 +1431,8 @@ def step_run(a):
         kill_my_containers()
         raise
     pool.shutdown()
+    if a.set:
+        runs = [dict(r, set=a.set) for r in runs]
     summary = summarize(a, runs, tiers, time.time() - t0)
     (a.results / "results.json").write_text(json.dumps(
         {"runs": runs, "summary": summary,
@@ -1552,6 +1564,8 @@ def write_junit(path, runs):
 
     for r in runs:
         name = f"xio-micro.{r['tier']}.{r['binary']}{r.get('rep', '')}"
+        if r.get("set"):
+            name += f".{r['set']}"
         for flake in r["flakes"]:
             suite(f"{name}.discarded-attempt-{flake['attempt']}",
                   flake["cases"], 0.0, True)
@@ -1662,11 +1676,55 @@ def gpu_line_coverage(a, info, runs):
     return json.loads((a.results / "coverage/gpu.json").read_text()), ""
 
 
+def merge_sets(a, paths):
+    """The results of every `run --set` as those of one run, written
+    where a run without --set writes its own."""
+    runs, tiers, problems = [], {}, []
+    setup = {"tiers": []}
+    total = {"seconds": 0.0, "bad": 0, "vm_boots": 0,
+             "vm_reboots_for_socket_race": 0}
+    ok = True
+    for path in paths:
+        res = json.loads(path.read_text())
+        runs += res["runs"]
+        sm = res["summary"]
+        for tier, st in sm["tiers"].items():
+            for status, n in st.items():
+                into = tiers.setdefault(tier, {})
+                into[status] = into.get(status, 0) + n
+        for key in total:
+            total[key] += sm[key]
+        ok = ok and sm["ok"]
+        problems += [f"{path.parent.name}: {p}" for p in sm["problems"]]
+        for key, value in res["setup"].items():
+            if key == "tiers":
+                setup["tiers"] += [t for t in value
+                                   if t not in setup["tiers"]]
+            elif key == "pc_coverage":
+                setup[key] = setup.get(key, False) or value
+            else:
+                setup.setdefault(key, value)
+    setup["tiers"].sort()
+    res = {"runs": runs, "setup": setup,
+           "summary": dict(total, seconds=round(total["seconds"], 1),
+                           tiers={t: tiers[t] for t in sorted(tiers)},
+                           ok=ok, problems=problems)}
+    (a.results / "results.json").write_text(json.dumps(res, indent=1) + "\n")
+    write_junit(a.results / "junit.xml", runs)
+    return res
+
+
 def step_report(a):
     res_path = a.results / "results.json"
-    if not res_path.exists():
+    sets = sorted((a.results / "sets").glob("*/results.json"))
+    if sets:
+        say(f"report: {len(sets)} sets: "
+            + ", ".join(p.parent.name for p in sets))
+        res = merge_sets(a, sets)
+    elif res_path.exists():
+        res = json.loads(res_path.read_text())
+    else:
         die(f"{res_path} is missing: run first")
-    res = json.loads(res_path.read_text())
     runs, setup = res["runs"], res["setup"]
     info = json.loads((a.work / "build/build.json").read_text())
     cov_dir = a.results / "coverage"
@@ -1709,7 +1767,8 @@ def step_report(a):
     for tier, st in res["summary"]["tiers"].items():
         md.append(f"| {tier} | " + " | ".join(
             str(st.get(s, 0)) for s in STATUSES) + " |")
-    md += ["", f"Wall clock: {res['summary']['seconds']} s.", ""]
+    md += ["", ("Run time, the sets added up" if sets else "Wall clock")
+           + f": {res['summary']['seconds']} s.", ""]
     if res["summary"]["problems"] or failures:
         md += [f"- {p}" for p in res["summary"]["problems"] + failures]
         md.append("")
@@ -1808,7 +1867,7 @@ def main():
         prog="xio-micro", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("step", choices=["base", "build", "image", "run",
-                                    "report", "all", "clean"])
+                                    "report", "all", "setup", "clean"])
     p.add_argument("--work", type=Path, default=REPO / "build-micro",
                    help="where everything is written (default: build-micro)")
     p.add_argument("--guest-image", default=os.environ.get("XMT_GUEST_IMAGE"),
@@ -1838,6 +1897,8 @@ def main():
     g.add_argument("--tier", choices=["local", "vm", "all"], default="all")
     g.add_argument("--only", help="binaries to run, comma-separated globs")
     g.add_argument("--filter", help="cases to run, a glob on the case name")
+    g.add_argument("--set", help="keep the results of this run apart, in "
+                                 "results/sets/SET; report merges the sets")
     g.add_argument("--known-issues", default=str(HERE / "known-issues.txt"),
                    help="the known-issues file, or 'none'")
     g.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 2),
@@ -1869,10 +1930,20 @@ def main():
     a.work = a.work.resolve()
     a.results = a.work / "results"
     a.images = {n: getattr(a, f"{n}_image") for n in IMAGES}
+    if a.set is not None:
+        if a.step != "run":
+            die("--set is for the run step")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", a.set):
+            die("--set takes letters, digits, '.', '_' and '-'")
 
     ok = True
-    steps = ["base", "build", "image", "run", "report"] \
-        if a.step == "all" else [a.step]
+    steps = [a.step]
+    if a.step == "all":
+        steps = ["base", "build", "image", "run", "report"]
+    elif a.step == "setup":
+        # With --tier local there is no VM to make an image for.
+        steps = ["build"] if a.tier == "local" else ["base", "build", "image"]
+        shutil.rmtree(a.results, ignore_errors=True)
     for step in steps:
         if step == "base":
             step_base(a)

@@ -39,9 +39,45 @@ VM carrying every binary, on its own, takes 22 s.
 # guest's disk.
 tests/micro/import-guest-image.sh -t xio-micro-guest:20261202
 
-# Everything: base, build, image, run both tiers, report.
+# Everything, as CTest tests: build, both tiers a set at a time, report.
+cmake -S tests/micro -B build-micro/ctest \
+  -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:20261202 -DXIO_MICRO_COVERAGE=ON
+ctest --test-dir build-micro/ctest -L micro -j 8 --output-on-failure
+
+# The same without CTest, as one run: base, build, image, run, report.
 tests/micro/xio-micro all --guest-image xio-micro-guest:20261202 --coverage
 ```
+
+### The CTest tests
+
+[CMakeLists.txt](CMakeLists.txt) registers the tests. It needs no
+compiler, so `tests/micro` configures on its own, as above, or as part
+of rocm-xio with `-DXIO_BUILD_MICRO_TESTS=ON`, which is off by default.
+
+| Test            | What                                                  |
+| --------------- | ----------------------------------------------------- |
+| `micro-setup`   | Fixture: `xio-micro setup`, which is base, build, image |
+| `micro-local-*` | One set of cases in the `local` tier, 12 sets         |
+| `micro-vm-*`    | Every case of one binary in a micro VM, 5 VMs         |
+| `micro-report`  | Fixture clean-up: `xio-micro report` over all sets    |
+
+All have the label `micro`; `micro-local` and `micro-vm` select a tier,
+and `ctest -R micro-local-queue` the sets of one binary. A set is a
+`xio-micro run --only <binary> --filter <glob> --set <name>`: `--set`
+keeps the results in `results/sets/<name>`, so that sets run side by
+side, and `report` merges them. The `local` sets name the groups that
+have a case the `local` tier can run, and a new group is in no set until
+`CMakeLists.txt` names it. The `vm` tier is not divided further: a set
+there costs a VM boot.
+
+| Option                   | What                                        |
+| ------------------------ | ------------------------------------------- |
+| `XIO_MICRO_GUEST_IMAGE`  | `--guest-image`; also the default toolchain |
+| `XIO_MICRO_TOOLCHAIN`    | `--toolchain`                               |
+| `XIO_MICRO_COVERAGE`     | Build with `--coverage`                     |
+| `XIO_MICRO_FAIL_ON_RACE` | `report --fail-on-race`                     |
+| `XIO_MICRO_VM`           | The `vm` tier; on when the host has `/dev/kvm` |
+| `XIO_MICRO_WORK`         | `--work` (default: `build-micro`)           |
 
 The exit status is 0 only when every case passed, was skipped or is a
 known issue, each tier had at least one pass, and the report could
@@ -51,7 +87,8 @@ measure what it was asked to. Results land in `build-micro/results/`
 | Path                 | What                                               |
 | -------------------- | -------------------------------------------------- |
 | `report.md`          | The summary and the coverage figures               |
-| `junit.xml`          | One suite for each binary and tier                 |
+| `junit.xml`          | One suite for each binary, tier and set            |
+| `sets/<set>/`        | With `run --set`: the results of that set alone    |
 | `results.json`       | Every case, and the images and options of the run  |
 | `coverage/`          | `host.*` (llvm-cov), `gpu.lcov`, `gpu.json`        |
 | `local/<binary>/`    | `tap.log`, `stderr.log`, rocjitsu's plugin logs    |
@@ -417,17 +454,16 @@ By default each binary has a VM of its own, `--jobs` at a time;
 
 ## In CI
 
-`.github/workflows/test-micro.yml` runs `xio-micro all --coverage
---fail-on-race` on a hosted runner, for pull requests and pushes to
-`main` that touch what the tests compile. It compiles in
-`rocm/dev-ubuntu-24.04:10.2.0-full`, keeps `build-micro/base` in the
-Actions cache so that the guest image is imported only when the guest or
-`xio-micro` changes, writes `report.md` to the job summary and uploads
-`build-micro/results`. It uses
-qemu-tool-action only to prepare the runner (`/dev/kvm`, oras, zstd):
-the action boots full guest images and waits for SSH, and a micro VM has
-neither. With the pinned rocjitsu image the job reports GPU lines as
-not measured. The workflow has not yet run on a hosted runner.
+`.github/workflows/test-micro.yml` runs the CTest tests, with coverage
+and `--fail-on-race`, on a hosted runner, for pull requests and pushes
+to `main` that touch what the tests compile. It compiles in the image
+`toolchain/` builds, which it keeps in the Actions cache, as it does
+`build-micro/base`, so that the guest image is imported only when the
+guest or `xio-micro` changes. It writes `report.md` to the job summary
+and uploads `build-micro/results`. It uses qemu-tool-action only to
+prepare the runner (`/dev/kvm`, oras, zstd): the action boots full guest
+images and waits for SSH, and a micro VM has neither. With the pinned
+rocjitsu image the job reports GPU lines as not measured.
 
 <!-- References -->
 
