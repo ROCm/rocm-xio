@@ -440,4 +440,4 @@ pinned rocjitsu image the job reports GPU lines as not measured.
 <!-- References -->
 
 [lvu-279]: https://github.com/nutanix/libvfio-user/issues/279
-[vfu-doorbell]: https://github.com/ROCm/rocm-xio/tree/feat/vfu-doorbell/tools/vfu-doorbell
+[vfu-doorbell]: ../../tools/vfu-doorbell

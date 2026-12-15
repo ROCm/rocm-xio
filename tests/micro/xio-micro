@@ -82,12 +82,17 @@ IMAGES = {
     "qemu": "docker.io/sbates130272/"
             "batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio"
             ":20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c",
-    "doorbell": "docker.io/sbates130272/batesste-ci-images-ubuntu-vfu-doorbell"
-                ":20261209.gf1eefd7-xio.edb4ab6-vfu.9d0916c",
+    # tools/vfu-doorbell of this repository, as vfu-doorbell-image.yml
+    # builds it on main: the commit tag, which does not move. The tests
+    # compile against tools/vfu-doorbell/vfu-doorbell.h, so move this when
+    # the register map there changes.
+    "doorbell": "ghcr.io/rocm/rocm-xio-vfu-doorbell"
+                ":9c0a78ce0b9f503041f44819f593fae609b5be54",
 }
 ROCJITSU_CONFIG = "/usr/local/share/rocjitsu/configs/gfx1250_mi455x.json"
 PC_COVERAGE_PLUGIN = "/usr/local/lib/librocjitsu_plugin_pc-coverage.so"
 QEMU_BIN = "/opt/qemu/bin/qemu-system-x86_64"
+DOORBELL_BIN = "/opt/vfu/vfu-doorbell"
 
 # What amdgpu needs to bind the emulated device; see qemu-tool's
 # amdgpu-probe for why each value is what it is.
@@ -619,7 +624,9 @@ if [ -n "$nvme_h" ] && /src/scripts/build/extract-nvme-defines.sh "$nvme_h" \
 else
   rm -f /build/generated/nvme-ep-generated.h
 fi
-flags="$flags -I/src/tests/micro/include -I/build/generated"
+# The register map of the vfu-doorbell servers, from the tool itself.
+flags="$flags -I/src/tests/micro/include -I/src/tools/vfu-doorbell"
+flags="$flags -I/build/generated"
 flags="$flags -I/src/src/include -I/src/src/common"
 if [ "$COVERAGE" = ON ]; then
   # Host code only: device code has no profile runtime to link against.
@@ -967,7 +974,7 @@ def vm_servers(a):
             f"--vfio-socket /run/vfu/gpu{n}.sock")
     for role in ("ringee", "ringer"):
         servers[role] = (a.images["doorbell"],
-                         f"vfu-doorbell --role {role} "
+                         f"{DOORBELL_BIN} --role {role} "
                          f"--socket /run/vfu/{role}.sock")
     return servers
 

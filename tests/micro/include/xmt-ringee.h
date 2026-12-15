@@ -266,15 +266,17 @@ private:
       why_ = "the ringee's magic register reads wrong";
       return;
     }
-    /* The server decides the register map; vfu-doorbell.h here is a copy
-     * of its header. A server built from a later map reports a version
-     * this copy does not know, and every offset below would be a guess. */
+    /* The server decides the register map. vfu-doorbell.h is this tree's,
+     * tools/vfu-doorbell, and the server is an image built from some
+     * commit of it: one built from another map reports a version this
+     * header does not know, and every offset below would be a guess. */
     uint32_t version = r32(VFU_DB_RE_VERSION);
     if (version != VFU_DB_RE_VERSION_VALUE)
       why_ = "the ringee reports register map version " +
              std::to_string(version) + ", not " +
              std::to_string(VFU_DB_RE_VERSION_VALUE) +
-             ": re-copy include/vfu-doorbell.h from the server's branch";
+             ": the doorbell image and tools/vfu-doorbell/vfu-doorbell.h"
+             " are of different register maps";
   }
 
   bool tried_ = false;
