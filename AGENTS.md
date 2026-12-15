@@ -33,6 +33,12 @@ For multi-queue NVMe runs, set an explicit queue id. On the current test node,
 the MTR SLC controller has `queue_count=33`, so `ROCXIO_NVME_QUEUE_ID=32` is the
 known-good value.
 
+## Hardware Coverage
+
+The NVMe endpoint has not been tested on gfx1250 hardware. It builds for
+gfx1250, where the wait before the SQ doorbell uses `s_wait_storecnt` instead of
+`s_waitcnt`, but that path is compile-tested only.
+
 ## Build Setup
 
 Use the CMake build tree with tests enabled. When validating both Broadcom and

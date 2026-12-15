@@ -17,23 +17,25 @@
 #include <hip/hip_runtime.h>
 
 // GFX12 (gfx1200, gfx1201, gfx1250) removed the unified s_waitcnt instruction
-// and replaced it with per-counter s_wait_* instructions. XIO_SDMA_WAITCNT()
-// selects the correct form at compile time so the same source builds for both
-// generations. The macro waits for all outstanding VMEM store and load
-// completions, which is what the SDMA ring-buffer submit path requires before
-// updating the write pointer and ringing the doorbell.
+// and replaced it with per-counter s_wait_* instructions.
+// XIO_SDMA_STORE_WAITCNT() selects the correct form at compile time so the same
+// source builds for both generations. It waits for this wave's outstanding
+// stores to complete, which is what the SDMA ring-buffer submit path requires:
+// packet writes must land before the write pointer update, and the write
+// pointer before the doorbell.
 //
 // GFX12 uses inline assembly rather than a clang builtin: the per-counter
 // builtins (__builtin_amdgcn_s_wait_{store,load}cnt) were not yet exposed in
 // the clang frontend shipped with ROCm 10.0, even though the assembler and
 // backend accept the instructions. The unified s_waitcnt builtin is accepted by
 // the frontend but the GFX12 backend cannot lower it, producing a link-time
-// "Cannot select: intrinsic %llvm.amdgcn.s.waitcnt" crash.
+// "Cannot select: intrinsic %llvm.amdgcn.s.waitcnt" crash. Other targets keep
+// s_waitcnt(0), which waits on all counters including stores.
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1250__)
-#define XIO_SDMA_WAITCNT()                                                     \
-  __asm__ volatile("s_wait_storecnt 0\n\ts_wait_loadcnt 0" ::: "memory")
+#define XIO_SDMA_STORE_WAITCNT()                                               \
+  __asm__ volatile("s_wait_storecnt 0" ::: "memory")
 #else
-#define XIO_SDMA_WAITCNT() __builtin_amdgcn_s_waitcnt(0)
+#define XIO_SDMA_STORE_WAITCNT() __builtin_amdgcn_s_waitcnt(0)
 #endif
 
 #include "sdma_packets.hpp"
@@ -455,17 +457,17 @@ struct SdmaQueueHandle {
         }
       }
     }
-    XIO_SDMA_WAITCNT();
+    XIO_SDMA_STORE_WAITCNT();
     __builtin_amdgcn_wave_barrier();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     __hip_atomic_store(wptr, pendingWptr, __ATOMIC_RELAXED,
                        __HIP_MEMORY_SCOPE_AGENT);
-    XIO_SDMA_WAITCNT();
+    XIO_SDMA_STORE_WAITCNT();
     __builtin_amdgcn_wave_barrier();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     __hip_atomic_store(doorbell, pendingWptr, __ATOMIC_RELAXED,
                        __HIP_MEMORY_SCOPE_SYSTEM);
-    XIO_SDMA_WAITCNT();
+    XIO_SDMA_STORE_WAITCNT();
     __builtin_amdgcn_wave_barrier();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     __hip_atomic_store(committedWptr, pendingWptr, __ATOMIC_RELAXED,
@@ -583,7 +585,7 @@ struct SdmaQueueSingleProducerHandle : SdmaQueueHandle {
   __device__ __forceinline__ void submitPacket(uint64_t base,
                                                uint64_t pendingWptr) const {
     *wptr = pendingWptr;
-    XIO_SDMA_WAITCNT();
+    XIO_SDMA_STORE_WAITCNT();
     __builtin_amdgcn_wave_barrier();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     *doorbell = pendingWptr;
