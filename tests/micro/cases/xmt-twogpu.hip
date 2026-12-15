@@ -36,9 +36,23 @@
 #include <vector>
 
 #include "xio.h"
+#include "xmt-queue-proto.h"
 #include "xmt-ringee.h"
 
 namespace {
+
+using xmt::Cqe;
+using xmt::dequeue_kernel;
+using xmt::enqueue_kernel;
+using xmt::kCqeSize;
+using xmt::kSqeSize;
+using xmt::payload_of;
+using xmt::Report;
+using xmt::result_of;
+using xmt::roundtrip_kernel;
+using xmt::Sqe;
+using xmt::Trip;
+using xmt::word_at;
 
 __global__ void iota_kernel(uint32_t* out, uint32_t n, uint32_t mul) {
   uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -76,139 +90,13 @@ __global__ void relay_kernel(volatile uint32_t* go, volatile uint32_t* done,
   *done = *go + value;
 }
 
-/** The word a slot holds: a function of the thread, slot and position. */
-__host__ __device__ inline uint64_t word_at(uint32_t thread, uint32_t slot,
-                                            uint32_t word) {
-  uint64_t x = ((uint64_t)thread << 40) ^ ((uint64_t)slot << 16) ^ word;
-  x ^= x >> 33;
-  x *= 0xff51afd7ed558ccdull;
-  x ^= x >> 33;
-  return x | 1;
-}
+/* ---- the live round trip of xmt-queue-proto.h --------------------------- */
 
-__global__ void enqueue_kernel(uint8_t* ring, uint32_t depth,
-                               uint32_t threads) {
-  uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= threads)
-    return;
-  uint64_t entry[8];
-  for (uint32_t slot = 0; slot < depth; slot++) {
-    for (uint32_t w = 0; w < 8; w++)
-      entry[w] = word_at(t, slot, w);
-    xio::XioComEnqueue<64, true>(entry, ring + ((size_t)t * depth + slot) * 64);
-  }
-}
-
-__global__ void dequeue_kernel(const uint8_t* ring, uint64_t* sums,
-                               uint32_t depth, uint32_t threads) {
-  uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= threads)
-    return;
-  uint64_t entry[8];
-  uint64_t sum = 0;
-  for (uint32_t slot = 0; slot < depth; slot++) {
-    xio::XioComDequeue<64>(ring + ((size_t)t * depth + slot) * 64, entry);
-    for (uint32_t w = 0; w < 8; w++)
-      sum += entry[w] * (slot * 131u + w + 1);
-  }
-  sums[t] = sum;
-}
-
-/* ---- the live round trip, as in xmt-queue ------------------------------ */
-
-constexpr uint32_t kSqeSize = 64;
-constexpr uint32_t kCqeSize = 16;
 constexpr uint32_t kDepth = 8;  /* slots in each ring */
 constexpr uint32_t kCount = 20; /* entries each queue carries: wraps twice */
 /* Doorbell registers 8 bytes apart: see known-issues.txt on stores by
  * several lanes to adjacent registers of a BAR. */
 constexpr uint32_t kDbStride = 8;
-
-struct Sqe {
-  uint32_t cid;
-  uint32_t thread;
-  uint64_t payload;
-  uint64_t pad[6];
-};
-static_assert(sizeof(Sqe) == kSqeSize, "Sqe is one submission slot");
-
-/* The phase bit is in the second word, which the device writes last: a
- * consumer that sees the phase flip can read the whole entry. */
-struct Cqe {
-  uint64_t result;
-  uint32_t cid;
-  uint16_t thread;
-  uint16_t status; /* bit 0: phase */
-};
-static_assert(sizeof(Cqe) == kCqeSize, "Cqe is one completion slot");
-
-__host__ __device__ inline uint64_t payload_of(uint32_t thread, uint32_t i) {
-  return word_at(thread, i, 7);
-}
-__host__ __device__ inline uint64_t result_of(uint64_t payload) {
-  return payload * 0x9e3779b97f4a7c15ull + 1;
-}
-
-/** What each GPU thread reports. */
-struct Report {
-  uint32_t completed;
-  uint32_t mismatches;
-  uint32_t timeouts;
-  uint32_t pad;
-};
-
-struct Trip {
-  uint8_t* sq;       /* threads * kDepth submission slots */
-  uint8_t* cq;       /* threads * kDepth completion slots */
-  uint8_t* doorbell; /* queue 0's doorbell register */
-  Report* report;
-  xmt::GateRef gate; /* see xmt-ringee.h */
-  uint32_t threads;
-  uint32_t spin; /* polls before a completion counts as timed out */
-};
-
-/* Each thread, on a queue pair of its own: post an entry, ring the
- * doorbell, wait for the completion. */
-__global__ void roundtrip_kernel(Trip trip) {
-  uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= trip.threads)
-    return;
-  uint8_t* sq = trip.sq + (size_t)t * kDepth * kSqeSize;
-  uint8_t* cq = trip.cq + (size_t)t * kDepth * kCqeSize;
-  uint32_t* doorbell = reinterpret_cast<uint32_t*>(trip.doorbell +
-                                                   t * kDbStride);
-  Report r = {};
-  xmt::gate_wait(trip.gate);
-  for (uint32_t i = 0; i < kCount && !r.timeouts; i++) {
-    uint32_t slot = i % kDepth;
-    Sqe sqe = {};
-    sqe.cid = i;
-    sqe.thread = t;
-    sqe.payload = payload_of(t, i);
-    xio::XioComEnqueue<kSqeSize>(&sqe, sq + (size_t)slot * kSqeSize);
-    xio::XioComDoorbell<uint32_t>(doorbell, i + 1);
-
-    /* The phase flips each time the ring wraps, starting at 1. */
-    uint16_t phase = ((i / kDepth) & 1) ^ 1;
-    volatile uint64_t* word1 = reinterpret_cast<volatile uint64_t*>(
-      cq + (size_t)slot * kCqeSize + 8);
-    uint32_t polls = 0;
-    while ((uint16_t)((*word1 >> 48) & 1) != phase && polls < trip.spin)
-      polls++;
-    if (polls >= trip.spin) {
-      r.timeouts++;
-      break;
-    }
-    Cqe cqe;
-    xio::XioComDequeue<kCqeSize>(cq + (size_t)slot * kCqeSize, &cqe);
-    if (cqe.cid != i || cqe.thread != t ||
-        cqe.result != result_of(payload_of(t, i)))
-      r.mismatches++;
-    r.completed++;
-  }
-  trip.report[t] = r;
-  xmt::gate_done(trip.gate);
-}
 
 /* ---- devices ----------------------------------------------------------- */
 
@@ -508,6 +396,11 @@ struct Lane {
     trip.report = (Report*)((uint8_t*)base + rep_off);
     trip.doorbell = ringee ? bar + VFU_DB_RE_WINDOW_BASE + key0 * kDbStride
                            : (uint8_t*)base + db_off;
+    trip.db_stride = kDbStride;
+    trip.depth = kDepth;
+    trip.count = kCount;
+    /* Lock-step: post an entry, ring, wait for its completion. */
+    trip.window = 1;
     trip.threads = threads;
     trip.spin = 1u << 24;
     return true;
@@ -923,12 +816,14 @@ XMT_REGISTER(twogpu) {
                    if (maker != owner)
                      XMT_HIP(ctx, access.enable(maker, owner));
                    ON_GPU(ctx, maker);
-                   hipLaunchKernelGGL(enqueue_kernel, dim3(1), dim3(threads), 0,
-                                      0, ring.as<uint8_t>(), depth, threads);
+                   hipLaunchKernelGGL((enqueue_kernel<64, true>), dim3(1),
+                                      dim3(threads), 0, 0, ring.as<uint8_t>(),
+                                      depth, threads);
                    SYNC(ctx, &access, &ring.buf, &sums.buf);
                    ON_GPU(ctx, owner);
-                   hipLaunchKernelGGL(dequeue_kernel, dim3(1), dim3(threads), 0,
-                                      0, ring.as<const uint8_t>(),
+                   hipLaunchKernelGGL((dequeue_kernel<64>), dim3(1),
+                                      dim3(threads), 0, 0,
+                                      ring.as<const uint8_t>(),
                                       sums.as<uint64_t>(), depth, threads);
                    SYNC(ctx, &access, &ring.buf, &sums.buf);
                    std::vector<uint64_t> got(threads);

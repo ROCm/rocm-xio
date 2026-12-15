@@ -260,7 +260,8 @@ case that hangs or crashes ends the process, and the runner starts the binary
 again after that case, in both tiers, so one bad case costs one case.
 `include/xmt-gpu.h` has the probes and `xmt::Buf`, a buffer by placement that
 frees itself; `include/xmt-ringee.h` has the ringee, the ringer and the gate;
-`include/xmt-nvme.h` the NVMe controller.
+`include/xmt-nvme.h` the NVMe controller; `include/xmt-queue-proto.h` the queue
+entries and kernels that `xmt-queue` and `xmt-twogpu` both run.
 
 Rules a case has to follow:
 
