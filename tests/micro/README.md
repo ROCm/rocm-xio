@@ -318,6 +318,10 @@ Rules a case has to follow:
   lines on 2026-12-11.
 - **Race detector.** rocjitsu's race plugin and wait checking are on in the
   `local` tier. 0 findings on 2026-12-11; `report --fail-on-race` fails on one.
+- **Instruction rules.** `instruction-rules.txt` names instructions a kernel
+  must not execute, and the report checks them against the same instruction-mix
+  records. It is how a cost that only shows on hardware is kept from coming
+  back: `xio::XioComEnqueue` without its fence must not wait on its stores.
 
 The report fails when a measure it was asked for is missing, such as a `local`
 run that left no plugin log.

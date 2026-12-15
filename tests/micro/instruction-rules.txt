@@ -1,0 +1,18 @@
+# Instructions a kernel must not execute, checked by `xio-micro report`
+# against rocjitsu's instruction-mix records of the local tier. One per
+# line:
+#
+#   forbid <kernel name glob> <mnemonic glob> <reason...>
+#
+# The kernel name is the demangled one the report shows. A rule that
+# matches no kernel that ran fails the report too, so a renamed kernel
+# does not leave its rule checking nothing.
+
+# xio::XioComEnqueue without its fence is plain stores: the copy and no
+# more. Volatile stores made each one system-coherent and waited for it,
+# eight stalls for a 64-byte entry, which capped a queue owner at about
+# 330k commands a second on an MI355X. A wait on stores here means that is
+# back.
+forbid xmt::enqueue_kernel<*,false> s_wait_storecnt XioComEnqueue waits for its stores again
+forbid xmt::enqueue_kernel<*,false> s_waitcnt* XioComEnqueue waits for its stores again
+forbid xmt::enqueue_kernel<*,false> flat_store_* XioComEnqueue stores through a volatile pointer again
