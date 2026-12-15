@@ -50,7 +50,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Not on main: a run there is the record of its commit, and it saves
+  # the caches the next pull request starts from.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The guest whose kernel and GPU modules the micro VM boots. A dated

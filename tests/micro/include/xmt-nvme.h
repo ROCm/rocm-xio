@@ -309,8 +309,11 @@ struct NvmeQueue {
   bool alloc(uint32_t id, uint32_t entries) {
     qid = id;
     depth = entries;
-    if (entries < 2 || entries > kMaxDepth)
+    if (entries < 2 || entries > kMaxDepth) {
+      mem.err = "a depth of " + std::to_string(entries) + ", not 2 to " +
+                std::to_string(kMaxDepth);
       return false;
+    }
     mem = Dma::make(4 * 4096, DmaKind::kLocked, false);
     return mem.ok();
   }

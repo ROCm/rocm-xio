@@ -159,12 +159,10 @@ __global__ void nvme_kernel(Job j) {
   if (t == j.threads) {
     /* Only while the gate is at this launch's generation: the count of a
      * later launch is not this one's to act on. */
-    volatile uint32_t* done = j.gate.words + 1;
-    volatile uint32_t* gen = j.gate.words + 2;
-    for (uint32_t spin = 0;
-         *done < j.threads && *gen == j.gate.gen && spin < (1u << 28); spin++) {
-    }
-    if (*done >= j.threads && *gen == j.gate.gen)
+    uint32_t done = xmt::gate_count(j.gate);
+    for (uint32_t spin = 0; done < j.threads && spin < (1u << 28); spin++)
+      done = xmt::gate_count(j.gate);
+    if (done != xmt::kGateMovedOn && done >= j.threads)
       xio::ringDoorbell(j.bar, xmt::kNvmeDoorbells, j.admin_tail);
     xmt::gate_done(j.gate);
   }

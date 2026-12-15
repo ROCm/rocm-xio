@@ -306,7 +306,7 @@ struct GateRef {
  *
  * So the kernel waits at the gate before its first store, the host opens
  * it only after the launch call has returned, and the host leaves the GPU
- * alone until every thread has said it is done. Three words of registered
+ * alone until every thread has said it is done. Two words of registered
  * host memory, no MMIO to the GPU in either direction while the kernel
  * stores. What the guest does to other devices meanwhile does not matter:
  * a CPU thread may read the ringee all the while.
@@ -318,7 +318,10 @@ struct GateRef {
  *
  * Every closing is a new generation. A kernel that outlives its case, for
  * instance one stuck on a store, neither passes a later case's gate nor
- * counts as one of that case's threads.
+ * counts as one of that case's threads: the count word carries the low 16
+ * bits of its generation above the count, and a thread adds to it with a
+ * compare-and-swap that fails once the generation has moved on. So at most
+ * 65535 threads, and a kernel 65536 closings old would count.
  */
 class Gate {
 public:
@@ -343,10 +346,9 @@ public:
     /* Generation 0 is what the words hold before the first closing. */
     if (++gen_ == 0)
       gen_ = 1;
-    /* The generation first: from here a kernel of an earlier one no
-     * longer counts, so the count can be cleared. */
-    words()[2] = gen_;
-    words()[1] = 0;
+    /* The generation and a count of none in one store: from here a
+     * kernel of an earlier generation can no longer add to it. */
+    words()[1] = gen_ << 16;
     return {(uint32_t*)buf_.gpu, gen_};
   }
 
@@ -361,10 +363,10 @@ public:
     usleep(2000);
     words()[0] = gen_;
     double deadline = detail::now_ms() + timeout_ms;
-    uint32_t done = words()[1];
+    uint32_t done = words()[1] & 0xffffu;
     while (done < threads && detail::now_ms() < deadline) {
       usleep(100);
-      done = words()[1];
+      done = words()[1] & 0xffffu;
     }
     /* And one for the threads to leave after they have reported. */
     if (done >= threads)
@@ -404,12 +406,32 @@ __device__ inline void gate_wait(GateRef g) {
   }
 }
 
+/** What gate_count returns once the gate is at a later generation. */
+constexpr uint32_t kGateMovedOn = ~0u;
+
+/**
+ * Kernel side: how many threads of this generation have said they are
+ * done, or kGateMovedOn. One load, so the count is this generation's.
+ */
+__device__ inline uint32_t gate_count(GateRef g) {
+  volatile uint32_t* count = g.words + 1;
+  uint32_t now = *count;
+  return (now & 0xffff0000u) == g.gen << 16 ? now & 0xffffu : kGateMovedOn;
+}
+
 /** Kernel side: this thread has made its last store. */
 __device__ inline void gate_done(GateRef g) {
   __threadfence_system();
-  volatile uint32_t* gen = g.words + 2;
-  if (*gen == g.gen)
-    atomicAdd(&g.words[1], 1u);
+  volatile uint32_t* count = g.words + 1;
+  const uint32_t mine = g.gen << 16;
+  /* Checking the generation and adding must be one step: between two, the
+   * host can close the gate and this thread count in the next case. */
+  for (uint32_t old = *count; (old & 0xffff0000u) == mine;) {
+    uint32_t seen = atomicCAS(&g.words[1], old, old + 1);
+    if (seen == old)
+      break;
+    old = seen;
+  }
 }
 
 /**

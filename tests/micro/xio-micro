@@ -1600,7 +1600,12 @@ def gpu_coverage(info, runs):
     the local tier, against the kernels each binary defines, and what its
     race detector found. Also the local runs that left no such records."""
     out, unobserved = {}, []
+    # Only the binaries the local tier ran: one that `run --only` left out
+    # would show every kernel it has as never run.
+    observed = {r["binary"] for r in runs if r["tier"] == "local"}
     for binary, defined in info["kernels"].items():
+        if binary not in observed:
+            continue
         ran, mnemonics, instructions, races = {}, set(), 0, []
         for r in runs:
             if r["tier"] != "local" or r["binary"] != binary or not r["dir"]:
@@ -1794,6 +1799,10 @@ def step_report(a):
                       f"{g['mnemonics']} | {len(g['race_findings'])} |")
         pct = 100.0 * k_ran / k_def if k_def else 0.0
         md += ["", f"Kernels run: {k_ran} of {k_def} ({pct:.0f}%).", ""]
+        left_out = sorted(set(info["kernels"]) - set(gpu))
+        if left_out:
+            md += ["Not counted, as the local tier did not run them: "
+                   + ", ".join(f"`{b}`" for b in left_out) + ".", ""]
         for b, g in gpu.items():
             if g["never_ran"]:
                 md += [f"Never run in the local tier, {b}: " +

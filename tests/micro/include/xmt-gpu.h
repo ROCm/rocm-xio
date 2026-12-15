@@ -85,8 +85,8 @@ struct Buf {
   /**
    * @param place     Where the buffer lives.
    * @param size      Bytes.
-   * @param portable  kRegistered only: every device may reach it, not
-   *                  just the one current here. For a buffer a kernel
+   * @param portable  kRegistered and kPinned: every device may reach it,
+   *                  not just the one current here. For a buffer a kernel
    *                  of either GPU is given, which the device pointer
    *                  of one device is not in general.
    */
@@ -114,7 +114,9 @@ struct Buf {
         break;
       }
       case Place::kPinned:
-        b.err = hipHostMalloc(&b.cpu, size, hipHostMallocDefault);
+        b.err = hipHostMalloc(&b.cpu, size,
+                              portable ? hipHostMallocPortable
+                                       : hipHostMallocDefault);
         if (b.err == hipSuccess) {
           memset(b.cpu, 0, size);
           b.gpu = b.cpu;

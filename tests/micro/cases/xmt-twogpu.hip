@@ -482,8 +482,10 @@ struct Lane {
     cq_off = pages((size_t)threads * kDepth * kSqeSize);
     db_off = cq_off + pages((size_t)threads * kDepth * kCqeSize);
     rep_off = db_off + pages((size_t)threads * kDbStride);
+    /* Portable: it is registered on whichever device is current here,
+     * and the lane's GPU may be the other one. */
     mem = xmt::Buf::make(xmt::Place::kRegistered,
-                         rep_off + pages(threads * sizeof(Report)));
+                         rep_off + pages(threads * sizeof(Report)), true);
     if (!mem.ok()) {
       ctx.fail(__FILE__, __LINE__, "queue memory: %s",
                hipGetErrorString(mem.err));
@@ -745,7 +747,7 @@ XMT_REGISTER(twogpu) {
              xmt::kGpu2, [=](xmt::Ctx& ctx) {
                Home home;
                const uint32_t n = 128;
-               xmt::Buf buf = xmt::Buf::make(place, 2 * n * 4);
+               xmt::Buf buf = xmt::Buf::make(place, 2 * n * 4, true);
                XMT_HIP(ctx, buf.err);
                for (int gpu : {0, 1}) {
                  ON_GPU(ctx, gpu);
@@ -771,7 +773,7 @@ XMT_REGISTER(twogpu) {
              xmt::kGpu2, [=](xmt::Ctx& ctx) {
                Home home;
                int b = 1 - a;
-               xmt::Buf buf = xmt::Buf::make(xmt::Place::kPinned, 4096);
+               xmt::Buf buf = xmt::Buf::make(xmt::Place::kPinned, 4096, true);
                XMT_HIP(ctx, buf.err);
                volatile uint32_t* w = (volatile uint32_t*)buf.cpu;
                void* pa = nullptr;
@@ -872,7 +874,7 @@ XMT_REGISTER(twogpu) {
              kPeer, [=](xmt::Ctx& ctx) {
                Home home;
                int peer = 1 - owner;
-               xmt::Buf go = xmt::Buf::make(xmt::Place::kPinned, 4096);
+               xmt::Buf go = xmt::Buf::make(xmt::Place::kPinned, 4096, true);
                XMT_HIP(ctx, go.err);
                ((volatile uint32_t*)go.cpu)[0] = 7;
                DevMem own = DevMem::make(owner, 4096);

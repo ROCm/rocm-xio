@@ -280,8 +280,9 @@ inline bool load_state(const char* path, unsigned* index, unsigned* dead) {
 }
 
 /* The end of a case that hung or crashed: its TAP line, what it had
- * collected, the profile, and out. write(2) only until the profile, which
- * is not async-signal-safe; if it faults or blocks, the handler is entered
+ * collected, the profile, and out. Until the profile it formats into a
+ * buffer on the stack and calls write(2), no stdio stream; the profile is
+ * not async-signal-safe, and if it faults or blocks, the handler is entered
  * again (SA_NODEFER, and the alarm set here) and leaves at once. */
 inline void leave(int status, const char* what, const char* verb, int sig) {
   Watch& w = watch();
@@ -548,6 +549,10 @@ inline int run(int argc, char** argv) {
       printf("ok %u - %s # time=%.1fms\n%s", i, c.name.c_str(), ms,
              ctx.detail().c_str());
     }
+    /* The case has reported. What goes wrong from here, in a case that is
+     * not run or when the process ends, is not this case's. */
+    w.index = 0;
+    w.name = nullptr;
     if (ctx.abandoned()) {
       printf("Bail out! %s left a kernel running\n", c.name.c_str());
       fflush(stdout);
