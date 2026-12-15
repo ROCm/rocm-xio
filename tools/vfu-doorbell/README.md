@@ -12,8 +12,9 @@ call chain an emulated GPU uses, and to read back exactly what arrived.
 | `vfu-doorbell --role ringer` | A vfio-user PCI device the guest programs to write a pattern of values to any guest physical address. It is the thing doing the ringing. |
 | `vfu-ring` | A guest userspace tool. It maps both BARs through sysfs, configures the overlays, rings from the CPU or through the ringer, and checks the ringee's counters. |
 
-`vfu-ring` needs no guest kernel driver. Run it as root; it maps `resource0` of
-each device and reads physical addresses with pagemap.
+`vfu-ring` needs no guest kernel driver by default. Run it as root; it maps
+`resource0` of each device and, in `--dma physical` mode, reads physical
+addresses with pagemap. The other `--dma` modes are below.
 
 ## What it tests, and what it does not
 
@@ -119,7 +120,7 @@ property, so the stack's QEMU image has to turn it on, for example with
 BAR fails with `ENOENT`. QEMU's own devices (pci-testdev, NVMe) and the ringee
 are all reached the same way.
 
-In the guest, copy `vfu-ring` over and run:
+In the guest, copy `vfu-ring` and `vfu-driver-select` over and run:
 
 ```bash
 sudo vfu-ring info                 # devices and configured regions
@@ -150,14 +151,39 @@ that because each value covers the earlier ones, an event overlay does not.
 that should be compared; a second run otherwise continues the first's sequence
 numbers and indexes and reports out-of-order writes.
 
-## Addresses: `--dma physical`
+## Addresses: `--dma` and `vfu-driver-select`
 
 The ringer writes by DMA, so it has to be told bus addresses: where the
-completion word is, and where the target's BAR is. `vfu-ring` reads the
-completion page's address from `/proc/self/pagemap` and a BAR's from its sysfs
-address, and prints `dma: physical addresses`. These are the addresses the
-ringer must use when the guest has no IOMMU or a pass-through one.
-`--dma physical` selects this explicitly and is the only mode.
+completion word is, and where the target's BAR is. `--dma MODE` picks how
+`vfu-ring` finds them:
+
+| Mode       | Where the addresses come from                    | IOMMU        |
+|------------|--------------------------------------------------|--------------|
+| `physical` | `/proc/self/pagemap` and the BAR's sysfs address | none or pass-through |
+| `vfu-dma`  | the `vfu-dma` kernel module, from the DMA API    | any          |
+| `vfio`     | the tool maps memory and BARs through VFIO       | any          |
+
+With an IOMMU, `vfio` makes type-1 mappings. With none it uses VFIO's no-IOMMU
+mode, which has no mapping interface, so the addresses are physical. The
+default is `vfu-dma` if `/dev/vfu-dma` exists, else `physical`, and the mode
+used is printed.
+
+`vfu-ring` never loads a module or binds a driver. Only one driver can be
+bound to the ringer at a time, so `vfu-driver-select` (run in the guest as
+root) leaves it on the one a mode needs:
+
+```bash
+sudo vfu-driver-select status     # what the ringer is on
+sudo vfu-driver-select physical   # no driver; vfu-dma unloaded
+sudo vfu-driver-select vfu-dma    # vfu-dma loaded and bound
+sudo vfu-driver-select vfio       # vfio-pci bound, VFIO switches set
+```
+
+The `vfu-dma` module is built in the guest with DKMS (it needs the kernel
+headers for the running kernel); the stack's playbook does that with
+`--tags all,vfu-dma`. `vfio` mode sets the VFIO unsafe-interrupts switch (a
+guest IOMMU without interrupt remapping needs it) or, with no IOMMU, VFIO's
+no-IOMMU mode, which taints the kernel. Use it in a test VM only.
 
 ## The ring command
 

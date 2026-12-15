@@ -3,9 +3,9 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# Build vfu-doorbell and vfu-ring inside an upstream libvfio-user image, so a
-# host without libvfio-user needs nothing installed. The binaries land in
-# OUT_DIR (default /tmp/vfu-doorbell/bin).
+# Build vfu-doorbell and vfu-ring (and copy vfu-driver-select) inside an upstream
+# libvfio-user image, so a host without libvfio-user needs nothing installed.
+# The binaries land in OUT_DIR (default /tmp/vfu-doorbell/bin).
 #
 #   IMAGE       container image with a toolchain and upstream libvfio-user
 #   OUT_DIR     where the binaries are copied
@@ -19,6 +19,8 @@ IMAGE="${IMAGE:-docker.io/sbates130272/batesste-ci-images-ubuntu-libvfio-user:vf
 OUT_DIR="${OUT_DIR:-/tmp/vfu-doorbell/bin}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The whole repository: vfu-ring shares kernel/vfu-dma/vfu-dma-uapi.h with
+# the vfu-dma module.
 REPO_DIR="$(cd "${SRC_DIR}/../.." && pwd)"
 
 mkdir -p "${OUT_DIR}"
@@ -31,5 +33,6 @@ docker run --rm \
     cmake -S /repo/tools/vfu-doorbell -B /tmp/build -DCMAKE_BUILD_TYPE='"'${BUILD_TYPE}'"' \
           -DCMAKE_C_FLAGS=-fno-omit-frame-pointer >/dev/null
     cmake --build /tmp/build -j"$(nproc)"
-    cp --remove-destination /tmp/build/vfu-doorbell /tmp/build/vfu-ring /out/'
+    cp --remove-destination /tmp/build/vfu-doorbell /tmp/build/vfu-ring /out/
+    cp --remove-destination /repo/tools/vfu-doorbell/vfu-driver-select /out/'
 ls -l "${OUT_DIR}"
