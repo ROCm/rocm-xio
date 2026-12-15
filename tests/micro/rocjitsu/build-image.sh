@@ -28,7 +28,12 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 COMMIT=c1beef0
-BASE=docker.io/sbates130272/batesste-ci-images-ubuntu-rocm-rocjitsu:20261209.gf1eefd7-rocjitsu.c1beef0
+# The rocjitsu image xio-micro is pinned to.
+BASE=$("$HERE/../xio-micro" images | sed -n 's/^rocjitsu=//p')
+if [ -z "$BASE" ]; then
+  echo "build-image: xio-micro images names no rocjitsu image" >&2
+  exit 1
+fi
 TAG=xio-micro-rocjitsu-cov:$COMMIT
 WORK=${TMPDIR:-/tmp}/xio-micro-rocjitsu
 ROCM=/opt/rocm

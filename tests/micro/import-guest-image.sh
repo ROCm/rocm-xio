@@ -25,10 +25,19 @@
 
 set -euo pipefail
 
-REF=docker.io/sbates130272/qemu-tool-rocm-golden:20261202.gfa32148
-TAG=xio-micro-guest:20261202
+# The guest and the QEMU image are the ones xio-micro is pinned to; the
+# tag of the Docker image is the guest's date.
+HERE=$(cd "$(dirname "$0")" && pwd)
+IMAGES=$("$HERE/xio-micro" images)
+REF=$(sed -n 's/^guest=//p' <<<"$IMAGES")
+QEMU_IMAGE=$(sed -n 's/^qemu=//p' <<<"$IMAGES")
+if [ -z "$REF" ] || [ -z "$QEMU_IMAGE" ]; then
+  echo "error: xio-micro images names no guest or no qemu image" >&2
+  exit 1
+fi
+TAG=${REF##*:}
+TAG=xio-micro-guest:${TAG%%.*}
 WORK=${TMPDIR:-/tmp}/xio-micro-import
-QEMU_IMAGE=docker.io/sbates130272/batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio:20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c
 
 while getopts "r:t:w:h" opt; do
   case "$opt" in

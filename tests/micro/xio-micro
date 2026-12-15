@@ -25,11 +25,13 @@ Steps, each a subcommand, in the order `all` runs them:
   run     one or both tiers; writes results and a JUnit file
   report  coverage and the summary, from the last run
 
-and two that `all` does not run:
+and three that `all` does not run:
 
   setup   base, build and image, and the results of earlier sets removed:
           what CTest runs once before the sets (tests/micro/CMakeLists.txt)
   clean   remove the containers a run that was killed left behind
+  images  print the images this tool is pinned to, a name=reference a
+          line: the scripts beside it and CI read them here
 
 `run --set NAME` keeps its results apart, in results/sets/NAME, so that
 several runs, each a part of the tests, can go on at once; `report` then
@@ -63,6 +65,16 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 
 # The images a run uses. Dated tags, never :latest; move them together.
+# This is the one place the micro tests name them: import-guest-image.sh,
+# rocjitsu/build-image.sh and the workflow ask `xio-micro images`.
+# scripts/test/qemu-tool-images.xml pins the same QEMU and rocjitsu for
+# the VM tests; move it with these.
+#
+# The guest whose kernel and GPU modules the micro VM boots: a qcow2
+# published as an OCI artifact, which import-guest-image.sh makes a Docker
+# image of.
+GUEST_REF = ("docker.io/sbates130272/qemu-tool-rocm-golden"
+             ":20261202.gfa32148")
 IMAGES = {
     "rocjitsu": "docker.io/sbates130272/"
                 "batesste-ci-images-ubuntu-rocm-rocjitsu"
@@ -1876,7 +1888,8 @@ def main():
         prog="xio-micro", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("step", choices=["base", "build", "image", "run",
-                                    "report", "all", "setup", "clean"])
+                                    "report", "all", "setup", "clean",
+                                    "images"])
     p.add_argument("--work", type=Path, default=REPO / "build-micro",
                    help="where everything is written (default: build-micro)")
     p.add_argument("--guest-image", default=os.environ.get("XMT_GUEST_IMAGE"),
@@ -1939,6 +1952,11 @@ def main():
     a.work = a.work.resolve()
     a.results = a.work / "results"
     a.images = {n: getattr(a, f"{n}_image") for n in IMAGES}
+    if a.step == "images":
+        print(f"guest={GUEST_REF}")
+        for name, ref in a.images.items():
+            print(f"{name}={ref}")
+        return
     if a.set is not None:
         if a.step != "run":
             die("--set is for the run step")

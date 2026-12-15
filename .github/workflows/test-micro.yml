@@ -55,9 +55,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The guest whose kernel and GPU modules the micro VM boots. A dated
-  # tag; move it with the images in tests/micro/xio-micro.
-  GUEST_REF: docker.io/sbates130272/qemu-tool-rocm-golden:20261202.gfa32148
   # Where the tests are compiled. Built here from tests/micro/toolchain,
   # 880 MB against the 9.5 GB of the vendor's dev image; point this at
   # ubuntu-rocm-hip-slim once batesste-ci-images publishes it, and drop
@@ -133,18 +130,18 @@ jobs:
 
       # The kernel, its GPU modules and BusyBox: 60 MB taken out of a
       # 9 GB guest image, so kept between runs. The key has the tool in
-      # it, since the tool decides what the base holds.
+      # it, since the tool names the guest and decides what the base holds.
       - name: Restore the guest base
         id: base
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build-micro/base
-          key: xio-micro-base-${{ env.GUEST_REF }}-${{ hashFiles('tests/micro/xio-micro') }}
+          key: xio-micro-base-${{ hashFiles('tests/micro/xio-micro', 'tests/micro/import-guest-image.sh') }}
 
       - name: Build the guest base
         if: steps.base.outputs.cache-hit != 'true'
         run: |
-          tests/micro/import-guest-image.sh -r "$GUEST_REF" \
+          tests/micro/import-guest-image.sh \
             -t xio-micro-guest:ci -w /mnt/xio-micro
           tests/micro/xio-micro base --guest-image xio-micro-guest:ci
           docker rmi xio-micro-guest:ci
