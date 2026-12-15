@@ -76,6 +76,12 @@
       "filter": { "include": { "label": "integration" } }
     },
     {
+      "name": "micro",
+      "displayName": "Micro tests (emulated GPU, needs Docker)",
+      "inherits": "base",
+      "filter": { "include": { "label": "micro" } }
+    },
+    {
       "name": "all",
       "displayName": "All tests",
       "inherits": "base"

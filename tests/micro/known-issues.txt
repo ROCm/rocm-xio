@@ -1,0 +1,29 @@
+# Cases that do not pass today, and why. One per line:
+#
+#   <tier> <kind> <glob> <reason...>
+#
+# tier  local, vm or any
+# kind  hang  the case never finishes. It is not run (each would cost a
+#             watchdog period) and is reported as a known issue.
+#       fail  the case runs and is expected to fail. If it passes, the
+#             run says so, and the line should be removed.
+#
+# `xio-micro run --known-issues none` runs everything as written.
+
+# rocjitsu (rocjitsu.c1beef0) coalesces the stores of several lanes of one
+# wave to adjacent addresses into a single span, and its vfio-user
+# transport refuses a span that is not mmap-backed ("refusing to reach
+# 0x...+128 because it is outside this transport's mmap-only policy"). A
+# peer BAR is never mmap-backed, so the stores never retire and the kernel
+# hangs. One lane, or lanes whose registers are not adjacent, are fine:
+# the same cases at twice the stride (s8 for w4, s16 for w8) all run.
+vm hang doorbell/index/w4*/s4/*/g1x4/* rocjitsu: multi-lane store to adjacent BAR registers never retires
+vm hang doorbell/index/w4*/s4/*/g1x32/* rocjitsu: multi-lane store to adjacent BAR registers never retires
+vm hang doorbell/index/w4*/s4/*/g1x64/* rocjitsu: multi-lane store to adjacent BAR registers never retires
+vm hang doorbell/index/w4*/s4/*/g4x16/* rocjitsu: multi-lane store to adjacent BAR registers never retires
+vm hang doorbell/index/w8*/s8/*/g1x64/* rocjitsu: multi-lane store to adjacent BAR registers never retires
+vm hang doorbell/event/w8/s8/*/g1x64/* rocjitsu: multi-lane store to adjacent BAR registers never retires
+
+# The same refusal for one lane storing 4 bytes at an address that is not a
+# multiple of 4 ("refusing to reach 0xfe602002+4").
+vm hang doorbell/rejected/between-registers rocjitsu: unaligned store to a BAR never retires

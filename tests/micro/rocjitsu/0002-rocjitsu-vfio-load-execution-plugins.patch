@@ -1,0 +1,296 @@
+Subject: [rocjitsu] Load execution plugins when serving a VMM
+
+run_vfio_server() built its machine without ever calling the plugin loader, so
+a "plugins" key was silently ignored under --vfio-socket and the CLI refused
+--plugin there. Load the group from the same config keys a launch reads,
+install it before the engine runs and shut it down after the engine stops.
+
+A server presenting several functions refuses a config that loads a plugin:
+plugin state is keyed on the dispatch ID, which is unique within one SoC only.
+The wait-checking requirement of register-hazard observers moves from
+rj_vm_load_plugins() into SoC::supports_register_hazard_observers() so that
+both hosts apply it.
+
+The statically linked CLI looked for plugins beside itself through dladdr(),
+which names the main executable as the command line did. Started through PATH,
+as a launch re-executes itself but a server does not, it found no directory
+and fell back to the dynamic linker's search path. Resolve the executable
+through /proc/self/exe in that case.
+
+Applies on top of the pc-coverage plugin patch, to ROCm/rocm-systems c1beef0.
+
+diff --git a/emulation/rocjitsu/docs/plugins.md b/emulation/rocjitsu/docs/plugins.md
+index 602cb27..d0b397e 100644
+--- a/emulation/rocjitsu/docs/plugins.md
++++ b/emulation/rocjitsu/docs/plugins.md
+@@ -307,6 +307,29 @@ profile stay required; unrelated configured plugins remain best-effort when
+ that need custom sink settings, are configured through a profile or an explicit
+ `--config <file>`.
+ 
++### Plugins when serving a VMM
++
++`rocjitsu --vfio-socket <path>` loads the plugins its config names, and those
++`--plugin` adds, exactly as a launch does: the same `plugins`, `sinks`,
++`required_plugins` and `require_all_plugins` keys, the same wait-checking
++requirement for the race plugin, and a failure to start when a required plugin
++does not load. The plugins observe the kernels the guest dispatches.
++
++```bash
++rocjitsu --config served.json --plugin pc-coverage \
++  --vfio-socket /tmp/rocjitsu-vfio/vfio-user.sock
++```
++
++Plugins are supported for one served function only. A server given several
++`--vfio-socket` paths and a config that loads a plugin refuses to start: a
++plugin keys its state on the dispatch ID, which is unique within one GPU, and
++writes one report.
++
++The summary record of a plugin is written when the server shuts down in an
++orderly way, on `SIGINT` or `SIGTERM`. A server that is killed writes none;
++records a plugin flushes as it goes, such as the per-dispatch records of
++instruction-mix and pc-coverage, are complete up to that point.
++
+ ### Plugin loader boundary
+ 
+ Plugins are repository-owned components built and shipped with rocjitsu. The
+diff --git a/emulation/rocjitsu/docs/rocjitsu-cli.md b/emulation/rocjitsu/docs/rocjitsu-cli.md
+index ee1da61..0f8b77c 100644
+--- a/emulation/rocjitsu/docs/rocjitsu-cli.md
++++ b/emulation/rocjitsu/docs/rocjitsu-cli.md
+@@ -106,7 +106,7 @@ Usage: rocjitsu [options] -- <app> [args...]
+ | `--node <id>` | Select a local node from a multi-node system manifest. Legacy `vm.gpu.num_gpus` configs need no node selector. Not available with `--attach` or `dbt_guest` mode. |
+ | `--exec-mode <mode>` | Override top-level `exec_mode` for this launch. Supported values are `functional` and `clocked`. Not available with `--attach` or `dbt_guest` mode. |
+ | `--gpus-per-node <n>` | Set `vm.gpu.num_gpus` for legacy configs. With a system manifest, the selected node must already have this GPU count. Not available with `--attach` or `dbt_guest` mode. |
+-| `--plugin <name>` | Require an execution plugin for this launch, using built-in defaults when the config has no entry for the plugin. Repeatable. Not available with `--attach`, `--vfio-socket`, or `dbt_guest` mode. |
++| `--plugin <name>` | Require an execution plugin for this launch, using built-in defaults when the config has no entry for the plugin. Repeatable. Not available with `--attach` or `dbt_guest` mode; with `--vfio-socket`, only when one function is served. |
+ | `--cpu-thread-budget <n>`, `--cpu-thread-budget=<n>` | Replace `cpu_thread_budget` for this launch only; the source JSON is left unchanged. Zero selects automatic sizing. Not available with `--attach`. Dedicated flags win over `--option`, regardless of argument order. |
+ | `--wait-checking <mode>`, `--wait-checking=<mode>` | Override wait checking for this launch only. `on` enables ordinary checks, `off` disables them, and `all` also enables gfx1250 XCNT checks. The source JSON is left unchanged. Not available with `--attach`. Dedicated flags win over `--option`, regardless of argument order. |
+ | `--option KEY=VALUE`, `-o KEY=VALUE` | Override a supported top-level config value for this launch. Supported keys are `cpu_thread_budget` and `wait_checking`; `--cpu-thread-budget` and `--wait-checking` take precedence. |
+diff --git a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/plugin_loader.cpp b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/plugin_loader.cpp
+index ad0cba7..826d3a5 100644
+--- a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/plugin_loader.cpp
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/plugin_loader.cpp
+@@ -130,7 +130,11 @@ std::string resolve_plugin_path(const std::string &soname, const std::string &pl
+ #if defined(__linux__)
+   Dl_info info{};
+   if (dladdr(reinterpret_cast<const void *>(&resolve_plugin_path), &info) != 0 && info.dli_fname) {
+-    const std::filesystem::path module = util::canonical_host_path(info.dli_fname);
++    // dladdr() names the main executable as the command line did, so one found
++    // through PATH has no directory to probe. The kernel knows where it is.
++    const bool has_directory = std::string_view(info.dli_fname).find('/') != std::string_view::npos;
++    const std::filesystem::path module =
++        util::canonical_host_path(has_directory ? info.dli_fname : "/proc/self/exe");
+     if (!module.empty()) {
+       const std::filesystem::path module_dir = module.parent_path();
+       // Shared-library hosts keep plugins beside librocjitsu. The statically
+diff --git a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/rj_vm.cpp b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/rj_vm.cpp
+index c5b413e..99dd78d 100644
+--- a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/rj_vm.cpp
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/rj_vm.cpp
+@@ -338,18 +338,11 @@ rj_status_t rj_vm_load_plugins(rj_vm_t *vm, const char *config_json, const char
+     return ROCJITSU_STATUS_INVALID_ARGUMENT;
+   }
+   std::shared_ptr<ExecutionPluginGroup> group = std::move(configured).value();
+-  if (group->observes_register_hazards()) {
+-    bool compatible = true;
+-    vm->soc->for_each_cu([&](const amdgpu::ComputeUnitCore *cu) {
+-      compatible &= cu->config().memory_wait_diagnostics != amdgpu::MemoryWaitDiagnostics::Off &&
+-                    cu->config().xcnt_diagnostics == amdgpu::MemoryWaitDiagnostics::Off;
+-    });
+-    if (!compatible) {
+-      util::Logger::warn("rj_vm_load_plugins failed: register-hazard observers require "
+-                         "ordinary wait checking enabled and XCNT disabled on every CU; "
+-                         "use --wait-checking=on");
+-      return ROCJITSU_STATUS_INVALID_ARGUMENT;
+-    }
++  if (group->observes_register_hazards() && !vm->soc->supports_register_hazard_observers()) {
++    util::Logger::warn("rj_vm_load_plugins failed: register-hazard observers require "
++                       "ordinary wait checking enabled and XCNT disabled on every CU; "
++                       "use --wait-checking=on");
++    return ROCJITSU_STATUS_INVALID_ARGUMENT;
+   }
+   // rj_vm_load_plugins() is a pre-run operation, so replacing and initializing
+   // the group cannot overlap simulation callbacks.
+diff --git a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.cpp b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.cpp
+index d95732e..d59a344 100644
+--- a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.cpp
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.cpp
+@@ -382,6 +382,15 @@ void SoC::set_plugin_group(std::shared_ptr<ExecutionPluginGroup> plugin_group) {
+   }
+ }
+ 
++bool SoC::supports_register_hazard_observers() {
++  bool supported = true;
++  for_each_cu([&](const amdgpu::ComputeUnitCore *cu) {
++    supported &= cu->config().memory_wait_diagnostics != amdgpu::MemoryWaitDiagnostics::Off &&
++                 cu->config().xcnt_diagnostics == amdgpu::MemoryWaitDiagnostics::Off;
++  });
++  return supported;
++}
++
+ void SoC::set_dispatch_threads(uint32_t threads) {
+   requested_dispatch_threads_ = std::max(threads, 1u);
+   apply_dispatch_threads();
+diff --git a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.h b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.h
+index c33e514..2c05b3d 100644
+--- a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.h
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/soc.h
+@@ -312,6 +312,13 @@ public:
+   /// @brief Set the execution plugin group and distribute to CPs/CUs.
+   void set_plugin_group(std::shared_ptr<ExecutionPluginGroup> plugin_group);
+ 
++  /// @brief Whether every compute unit checks waits the way a plugin that
++  /// observes register hazards needs.
++  /// @details Such a plugin sees a hazard only where the compute unit looks for
++  /// one: ordinary wait checking must be on, and XCNT checking off, on every
++  /// compute unit. A host checks this before installing such a group.
++  bool supports_register_hazard_observers();
++
+   /// @brief Set the requested shared CPU pool width for functional CU execution.
+   ///
+   /// @details This controls host acceleration rather than modeled GPU
+diff --git a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vmm/vfu/vfio_server.cpp b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vmm/vfu/vfio_server.cpp
+index 2deba5a..fd7ad76 100644
+--- a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vmm/vfu/vfio_server.cpp
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vmm/vfu/vfio_server.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "rocjitsu/vmm/vfu/vfio_server.h"
+ 
++#include "rocjitsu/config/config_common.h"
+ #include "rocjitsu/config/config_loader.h"
+ #include "rocjitsu/stats/statistics.h"
+ #include "rocjitsu/vm/amdgpu/pci/bar_access_trace.h"
+@@ -10,6 +11,7 @@
+ #include "rocjitsu/vm/amdgpu/pci/gpu_pci_device_spec.h"
+ #include "rocjitsu/vm/amdgpu/pci/register_symbols.h"
+ #include "rocjitsu/vm/peer_memory_fabric.h"
++#include "rocjitsu/vm/plugins/plugin_loader.h"
+ #include "rocjitsu/vm/soc.h"
+ #include "rocjitsu/vm/topology_assembly.h"
+ #include "rocjitsu/vm/virtual_machine.h"
+@@ -449,6 +451,49 @@ int run_vfio_server_impl(const std::string &config_path,
+   // a second one in front of the same hardware.
+   engine.register_as_primary();
+ 
++  // Execution plugins, from the "plugins" and "sinks" keys a launch reads.
++  // Installed before the engine runs, as rj_vm_load_plugins() does, so no
++  // simulation callback overlaps onInit(). A config that names none leaves the
++  // SoCs with the groups they were built with.
++  std::shared_ptr<ExecutionPluginGroup> plugin_group;
++  {
++    util::StringDiagnostic plugin_diagnostic;
++    const util::FailureOr<std::string> config_json =
++        config::read_config_file(config_path, plugin_diagnostic.emitter());
++    if (config_json.failed()) {
++      util::Logger::warn("vfu: cannot load execution plugins: ", plugin_diagnostic.message());
++      return 1;
++    }
++    util::FailureOr<std::shared_ptr<ExecutionPluginGroup>> configured =
++        PluginLoader::configure_plugin_group(config_json.value(), {}, plugin_diagnostic.emitter());
++    if (configured.failed()) {
++      util::Logger::warn("vfu: cannot load execution plugins: ", plugin_diagnostic.message());
++      return 1;
++    }
++    if (!configured.value()->empty()) {
++      // A plugin keys its state on the dispatch ID, which is unique within one
++      // SoC only, and a group writes one report per plugin. Observing one
++      // function of several would report a part of the node as the whole.
++      if (socket_paths.size() > 1) {
++        util::Logger::warn(
++            std::format("vfu: execution plugins support only one VFIO function; {} were requested",
++                        socket_paths.size()));
++        return 1;
++      }
++      SoC *observed_soc = machine_ptr->soc(0);
++      if (configured.value()->observes_register_hazards() &&
++          !observed_soc->supports_register_hazard_observers()) {
++        util::Logger::warn("vfu: cannot load execution plugins: register-hazard observers require "
++                           "ordinary wait checking enabled and XCNT disabled on every CU; "
++                           "use --wait-checking=on");
++        return 1;
++      }
++      plugin_group = std::move(configured).value();
++      observed_soc->set_plugin_group(plugin_group);
++      plugin_group->onInit();
++    }
++  }
++
+   int status = 0;
+   // Started after the mask is in place so it inherits it: a shutdown signal must
+   // reach the thread waiting for one below, not interrupt the engine.
+@@ -724,6 +769,10 @@ int run_vfio_server_impl(const std::string &config_path,
+   // owns the complete topology. Frontends release their borrowed SoC state
+   // before the engine object later destroys that topology.
+   engine_run.stop();
++  // The engine has stopped, so no simulation callback overlaps onShutdown().
++  if (plugin_group) {
++    plugin_group->onShutdown();
++  }
+   if (const auto &statistics = machine_ptr->statistics()) {
+     statistics->value.mark_run_complete();
+     const bool orderly_stop = engine_status.reason == simdojo::ExitReason::EXIT_REQUEST &&
+diff --git a/emulation/rocjitsu/tests/CMakeLists.txt b/emulation/rocjitsu/tests/CMakeLists.txt
+index 76ec872..351aea1 100644
+--- a/emulation/rocjitsu/tests/CMakeLists.txt
++++ b/emulation/rocjitsu/tests/CMakeLists.txt
+@@ -1185,14 +1185,36 @@ add_test(
+         -P ${_rj_cli_failure_script}
+ )
+ 
+-add_test(
+-    NAME RocjitsuVfioRejectsPlugin
+-    COMMAND
+-        ${CMAKE_COMMAND} "-DTEST_EXECUTABLE=$<TARGET_FILE:rocjitsu_bin>"
+-        "-DTEST_ARGS=--profile;mi350x;--plugin;race;--vfio-socket;/tmp/rocjitsu-vfio.sock"
+-        "-DTEST_REGEX=--plugin cannot be combined with --vfio-socket" -P
+-        ${_rj_cli_failure_script}
+-)
++if(ROCJITSU_ENABLE_VFIO)
++    # The server reaches its plugins only for a GPU it can present to a guest.
++    set(_rj_vfio_plugin_config
++        "${PROJECT_SOURCE_DIR}/configs/gfx1250_mi455x.json"
++    )
++    add_test(
++        NAME RocjitsuVfioRejectsMissingRequiredPlugin
++        COMMAND
++            ${CMAKE_COMMAND} "-DTEST_EXECUTABLE=$<TARGET_FILE:rocjitsu_bin>"
++            "-DTEST_ARGS=--config;${_rj_vfio_plugin_config};--plugin;missing;--vfio-socket;${CMAKE_CURRENT_BINARY_DIR}/rocjitsu-vfio-plugin.sock"
++            "-DTEST_REGEX=vfu: cannot load execution plugins: required plugin 'missing' failed to load"
++            -P ${_rj_cli_failure_script}
++    )
++    add_test(
++        NAME RocjitsuVfioRejectsRacePluginWithoutWaitChecking
++        COMMAND
++            ${CMAKE_COMMAND} "-DTEST_EXECUTABLE=$<TARGET_FILE:rocjitsu_bin>"
++            "-DTEST_ARGS=--config;${_rj_vfio_plugin_config};--wait-checking=off;--plugin;race;--vfio-socket;${CMAKE_CURRENT_BINARY_DIR}/rocjitsu-vfio-plugin.sock"
++            "-DTEST_REGEX=vfu: cannot load execution plugins: register-hazard observers require"
++            -P ${_rj_cli_failure_script}
++    )
++    add_test(
++        NAME RocjitsuVfioRejectsPluginForSeveralFunctions
++        COMMAND
++            ${CMAKE_COMMAND} "-DTEST_EXECUTABLE=$<TARGET_FILE:rocjitsu_bin>"
++            "-DTEST_ARGS=--config;${_rj_vfio_plugin_config};--gpus-per-node;2;--plugin;logging;--vfio-socket;${CMAKE_CURRENT_BINARY_DIR}/rocjitsu-vfio-plugin0.sock;--vfio-socket;${CMAKE_CURRENT_BINARY_DIR}/rocjitsu-vfio-plugin1.sock"
++            "-DTEST_REGEX=vfu: execution plugins support only one VFIO function; 2 were requested"
++            -P ${_rj_cli_failure_script}
++    )
++endif()
+ add_test(
+     NAME RocjitsuDbtHardwareRejectsNumThreads
+     COMMAND
+diff --git a/emulation/rocjitsu/tools/rocjitsu/main.cpp b/emulation/rocjitsu/tools/rocjitsu/main.cpp
+index ac1cf01..ca11dde 100644
+--- a/emulation/rocjitsu/tools/rocjitsu/main.cpp
++++ b/emulation/rocjitsu/tools/rocjitsu/main.cpp
+@@ -1527,10 +1527,6 @@ int main(int argc, char *argv[]) {
+     std::cerr << "rocjitsu: --plugin cannot be combined with --attach\n";
+     return 1;
+   }
+-  if (!overrides.plugins.empty() && !vfio_sockets.empty()) {
+-    std::cerr << "rocjitsu: --plugin cannot be combined with --vfio-socket\n";
+-    return 1;
+-  }
+   if (overrides.cpu_thread_budget && attach_mode) {
+     std::cerr << "rocjitsu: --cpu-thread-budget cannot be combined with --attach\n";
+     return 1;
