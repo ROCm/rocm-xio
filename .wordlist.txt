@@ -1294,6 +1294,8 @@ rocjitsu
 KvMem
 kvverify
 vfu
+ringee
+testdev
 RelWithDebInfo
 Wno
 noinline
