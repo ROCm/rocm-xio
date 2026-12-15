@@ -23,6 +23,9 @@
 
 ### Changed
 
+- `tools/vfu-doorbell`: the ringer's register map is version 2, and `vfu-ring`
+  refuses a ringee or ringer whose map version is not the one it was built for.
+
 ### Removed
 
 ### Limitations
