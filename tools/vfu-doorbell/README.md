@@ -210,7 +210,7 @@ ring --ringee qemu-pci-testdev --count 10            a named device's doorbell
 ring --ringee qemu-nvme,sq=free --count 3            an NVMe queue's doorbell
 ring --ringee 0000:00:03.0,offset=0x10f0 --count 1   any PCI device
 ring --ringer cpu ...                                the CPU writes instead
-ring --ringer vfu-doorbell,mode=shm ...              a ringer option
+ring --ringer vfu-doorbell,poll-mmio ...             a ringer option
 ring --preset index-ringer                           a whole run
 ```
 
@@ -265,9 +265,10 @@ testdev-qemu-ringer  QEMU pci-testdev doorbell, ringer
 (`monotonic`, `repeat` or `random`), `nslots`, `stride`, `seq` (or `seq=0|1`)
 and `delay-ns`. For a region they override what its config implies, so a wrong
 `size` sends malformed writes on purpose. `qids`, `qid0` and `ring` apply to
-keyed regions only and are an error elsewhere. The ringer takes `mode=sgl|shm`
-and `timeout-ms=N`, and `qemu-nvme` takes `sq`, `cq`, `offset` and `force`.
-`vfu-ring help` lists them all with one line each.
+keyed regions only and are an error elsewhere. The ringer takes `inline`,
+`poll-mmio`, `mode=sgl|shm` and `timeout-ms=N`, and `qemu-nvme` takes `sq`,
+`cq`, `offset` and `force`. `vfu-ring help` lists them all with one line
+each.
 
 ## Server logs
 
@@ -316,11 +317,34 @@ A CPU store that matches a registered ioeventfd (testdev BAR0 offset 0, value
 0xFA) is completed by KVM and never traced. The ringer's write to the same
 address is traced, because it is delivered by software dispatch.
 
-## Completion
+## Completion, and a hazard the rig reproduces
 
-The tool does not poll the ringer over MMIO. When a job ends the ringer stores
-a cookie into a guest RAM page, which is a DMA-mapped store with no protocol
-message, and the guest polls that page.
+libvfio-user is not thread safe and an sgl write to a BAR waits for QEMU's reply
+on the same socket that carries the guest's own accesses to the device. If the
+guest reads a ringer register while a write is in flight, the guest's CPU holds
+QEMU's global lock waiting on the ringer, while QEMU needs that lock to answer
+the ringer. The two wait on each other until QEMU's message timeout, and the
+library reports unexpected requests ("not a command req"). An emulated GPU that
+issues a doorbell write from its own thread has the same structure.
+
+The tool therefore does not poll the ringer over MMIO. The ringer stores a
+cookie into a guest RAM page when the job ends, which is a DMA-mapped store with
+no protocol message, and the guest polls that page. Pass `--ringer
+vfu-doorbell,poll-mmio` to poll the STATUS register instead and reproduce the
+hazard:
+
+```bash
+sudo vfu-ring ring --ringer vfu-doorbell,poll-mmio,timeout-ms=40000 \
+    --ringee vfu-doorbell,region=0 --count 200
+```
+
+The ringer option `inline` performs the writes from inside the ringer's BAR
+callback instead of its worker thread, the other way to hit the same
+restriction.
+
+Both options can hang the guest until QEMU's message timeout. They are not a
+supported way to run the rig, and nothing here works around the hang: avoiding
+it needs QEMU and libvfio-user work, which is outside this tool.
 
 ## Observed behaviour
 
@@ -334,9 +358,12 @@ announced, but a BAR has no file descriptor to map.
 
 Against the fork QEMU `4cb9698` and libvfio-user `3719c3a`, `selftest` passes
 all eight scenarios (CPU and ringer, index, keyed with two queue ids on one
-register, event, and backwards-index detection). libvfio-user prints its
-one-time "without the twin_socket feature" warning on the first server-initiated
-write because QEMU's client does not negotiate the second socket.
+register, event, and backwards-index detection). `ring --ringer
+vfu-doorbell,poll-mmio --ringee vfu-doorbell,region=0 --count 200` stalls: 196
+of 200 writes fail with `EPROTO` after tens of seconds and the ringer logs "not
+a command req" for nearly every message. libvfio-user prints its one-time
+"without the twin_socket feature" warning on the first server-initiated write
+because QEMU's client does not negotiate the second socket.
 
 ## Notes
 

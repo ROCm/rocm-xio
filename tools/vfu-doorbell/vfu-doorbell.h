@@ -158,14 +158,18 @@ struct vfu_db_log_entry {
  * Completion without MMIO: when DONE_GPA is non-zero the ringer stores the
  * 8-byte DONE_VALUE there (guest RAM, a plain DMA-mapped store, no protocol
  * message) after the job finishes. A guest that polls that word never touches
- * the ringer's BAR while a job runs.
+ * the ringer's BAR while a job runs. Polling STATUS over MMIO instead can
+ * deadlock against the ringer's synchronous DMA_WRITE; see README.md.
  */
 #define VFU_DB_R_DONE_GPA 0x090u   /* u64 */
 #define VFU_DB_R_DONE_VALUE 0x098u /* u64 */
 
 /* Ringer flags. */
-#define VFU_DB_RF_SEQ (1u << 0)    /* insert per-key sequence numbers */
-#define VFU_DB_RF_KEYED (1u << 1)  /* encode ring and queue id (size 8) */
+#define VFU_DB_RF_SEQ (1u << 0)   /* insert per-key sequence numbers */
+#define VFU_DB_RF_KEYED (1u << 1) /* encode ring and queue id (size 8) */
+#define VFU_DB_RF_INLINE                                                       \
+  (1u << 2)                        /* write from inside the BAR callback:      \
+                                      reproduces the single-socket deadlock */
 #define VFU_DB_RF_POSTED (1u << 3) /* reserved: no posted API yet */
 
 #define VFU_DB_PAT_MONOTONIC 0u /* index += step per write to a key */

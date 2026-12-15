@@ -17,7 +17,8 @@
  *
  * libvfio-user is not thread safe, so every library call is made under
  * lib_lock. The ringer's worker holds it across vfu_sgl_write(), which waits
- * for QEMU's reply; that is the same structure as a GPU emulator.
+ * for QEMU's reply; that is the same structure as a GPU emulator and is what
+ * makes the single-socket deadlock reproducible.
  */
 #define _GNU_SOURCE
 #include "vfu-doorbell.h"
@@ -583,14 +584,16 @@ static const char* mode_name(uint32_t mode) {
   return mode == VFU_DB_MODE_SHM ? "shm" : "sgl";
 }
 
-/* One write, under lib_lock. */
+/* One write. When the caller already holds lib_lock (the INLINE path) pass
+ * locked = true. */
 static int do_write(struct ringer* g, const struct job* j, uint64_t gpa,
-                    uint64_t value) {
+                    uint64_t value, bool locked) {
   uint8_t bytes[8];
   int rc;
 
   store_le(bytes, j->size, value);
-  pthread_mutex_lock(&lib_lock);
+  if (!locked)
+    pthread_mutex_lock(&lib_lock);
   if (j->mode == VFU_DB_MODE_SHM) {
     dma_sg_t* sg = alloca(dma_sg_size());
     struct iovec iov;
@@ -623,19 +626,20 @@ static int do_write(struct ringer* g, const struct job* j, uint64_t gpa,
       errno = ENOENT;
   }
   int saved = errno;
-  pthread_mutex_unlock(&lib_lock);
+  if (!locked)
+    pthread_mutex_unlock(&lib_lock);
   errno = saved;
   return rc;
 }
 
 /* Tell the guest the job is over by storing a cookie into guest RAM. */
-static void signal_done(struct ringer* g, const struct job* j) {
+static void signal_done(struct ringer* g, const struct job* j, bool locked) {
   if (!j->done_gpa)
     return;
   struct job dj = *j;
   dj.mode = VFU_DB_MODE_SHM;
   dj.size = 8;
-  if (do_write(g, &dj, j->done_gpa, j->done_value) != 0)
+  if (do_write(g, &dj, j->done_gpa, j->done_value, locked) != 0)
     fprintf(stderr, "%s: could not signal completion at gpa 0x%llx\n",
             role_name, (unsigned long long)j->done_gpa);
 }
@@ -665,15 +669,17 @@ static void run_job(struct ringer* g, const struct job* j) {
     atomic_store(&g->last_errno,
                  (j->flags & VFU_DB_RF_POSTED) ? EOPNOTSUPP : EINVAL);
     atomic_store(&g->status, VFU_DB_ST_ERROR);
-    signal_done(g, j);
+    signal_done(g, j, (j->flags & VFU_DB_RF_INLINE) != 0);
     free(per_key);
     free(seqs);
     return;
   }
+  const bool locked = (j->flags & VFU_DB_RF_INLINE) != 0;
   fprintf(stderr,
-          "%s: job: gpa=0x%llx count=%u size=%u nslots=%u%s mode=%s%s\n",
+          "%s: job: gpa=0x%llx count=%u size=%u nslots=%u%s mode=%s%s%s\n",
           role_name, (unsigned long long)j->gpa, j->count, j->size, nslots,
-          keyed ? " keyed" : "", mode_name(j->mode), seq_en ? " seq" : "");
+          keyed ? " keyed" : "", mode_name(j->mode), seq_en ? " seq" : "",
+          locked ? " inline" : "");
   const uint64_t start = now_ns();
   for (uint32_t i = 0; i < j->count && !stop_requested; i++) {
     uint32_t slot = i % nslots;
@@ -691,7 +697,7 @@ static void run_job(struct ringer* g, const struct job* j) {
     uint64_t v = vfu_db_pack(j->size, keyed, idx, j->ring, j->qid0 + qi, seq,
                              seq_en);
     uint64_t t0 = now_ns();
-    int rc = do_write(g, j, j->gpa + (uint64_t)slot * j->stride, v);
+    int rc = do_write(g, j, j->gpa + (uint64_t)slot * j->stride, v, locked);
     uint64_t lat = now_ns() - t0;
     if (lat > max_lat)
       max_lat = lat;
@@ -722,7 +728,7 @@ static void run_job(struct ringer* g, const struct job* j) {
           role_name, (unsigned long long)sent, (unsigned long long)errors,
           atomic_load(&g->last_errno), (double)(now_ns() - start) / 1e6,
           (double)max_lat / 1e3);
-  signal_done(g, j);
+  signal_done(g, j, locked);
   free(per_key);
   free(seqs);
 }
@@ -829,12 +835,17 @@ static void ringer_write32(struct ringer* g, uint64_t off, uint32_t v) {
       break;
     case VFU_DB_R_GO:
       if (v == 1 && atomic_load(&g->status) != VFU_DB_ST_RUNNING) {
-        atomic_store(&g->status, VFU_DB_ST_RUNNING);
-        pthread_mutex_lock(&g->job_lock);
-        g->job = g->regs;
-        g->job_pending = true;
-        pthread_cond_signal(&g->job_cv);
-        pthread_mutex_unlock(&g->job_lock);
+        if (g->regs.flags & VFU_DB_RF_INLINE) {
+          /* Inside the BAR callback, with lib_lock held by the caller. */
+          run_job(g, &g->regs);
+        } else {
+          atomic_store(&g->status, VFU_DB_ST_RUNNING);
+          pthread_mutex_lock(&g->job_lock);
+          g->job = g->regs;
+          g->job_pending = true;
+          pthread_cond_signal(&g->job_cv);
+          pthread_mutex_unlock(&g->job_lock);
+        }
       }
       break;
     default:

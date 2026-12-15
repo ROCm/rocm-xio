@@ -335,8 +335,10 @@ struct opts {
   bool keyed;
   uint32_t delay_ns;
   uint32_t mode;
+  bool inline_mode;
   uint64_t stride;
   unsigned timeout_ms;
+  bool poll_mmio; /* poll STATUS over MMIO: can deadlock, see README.md */
   /* ring --raw/--preset: another device than the ringee: where the CPU path
    * stores and whose BAR0 the ringer writes to. */
   struct dev* dst;
@@ -824,6 +826,8 @@ static struct ring_result ringer_run(const struct region_cfg* c, uint32_t count,
     flags |= VFU_DB_RF_SEQ;
   if (o->keyed)
     flags |= VFU_DB_RF_KEYED;
+  if (o->inline_mode)
+    flags |= VFU_DB_RF_INLINE;
   struct dev* target = o->dst ? o->dst : &ringee;
   uint64_t target_bus;
   if (!use_provider()->target_base(target, &target_bus)) {
@@ -844,20 +848,30 @@ static struct ring_result ringer_run(const struct region_cfg* c, uint32_t count,
   wr32(&ringer, VFU_DB_R_PATTERN, o->pattern);
   wr32(&ringer, VFU_DB_R_DELAY_NS, o->delay_ns);
   wr32(&ringer, VFU_DB_R_MODE, o->mode);
-  if (!ensure_done_page()) {
-    res.status = VFU_DB_ST_ERROR;
-    return res;
+  uint64_t cookie = 0;
+  if (!o->poll_mmio) {
+    if (!ensure_done_page()) {
+      res.status = VFU_DB_ST_ERROR;
+      return res;
+    }
+    cookie = (now_ns() << 1) | 1;
+    *done_word = 0;
+    wr64(&ringer, VFU_DB_R_DONE_GPA, done_bus);
+    wr64(&ringer, VFU_DB_R_DONE_VALUE, cookie);
+  } else {
+    wr64(&ringer, VFU_DB_R_DONE_GPA, 0);
   }
-  const uint64_t cookie = (now_ns() << 1) | 1;
-  *done_word = 0;
-  wr64(&ringer, VFU_DB_R_DONE_GPA, done_bus);
-  wr64(&ringer, VFU_DB_R_DONE_VALUE, cookie);
   wr32(&ringer, VFU_DB_R_GO, 1);
 
   const uint64_t deadline = now_ns() + (uint64_t)o->timeout_ms * 1000000ull;
   for (;;) {
-    if (__atomic_load_n(done_word, __ATOMIC_ACQUIRE) == cookie)
+    if (o->poll_mmio) {
+      res.status = rd32(&ringer, VFU_DB_R_STATUS);
+      if (res.status == VFU_DB_ST_DONE || res.status == VFU_DB_ST_ERROR)
+        break;
+    } else if (__atomic_load_n(done_word, __ATOMIC_ACQUIRE) == cookie) {
       break;
+    }
     if (now_ns() > deadline) {
       res.timed_out = true;
       break;
@@ -865,7 +879,7 @@ static struct ring_result ringer_run(const struct region_cfg* c, uint32_t count,
     struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000 * 1000};
     nanosleep(&ts, NULL);
   }
-  if (!res.timed_out)
+  if (!o->poll_mmio && !res.timed_out)
     res.status = rd32(&ringer, VFU_DB_R_STATUS);
   res.sent = rd64(&ringer, VFU_DB_R_SENT);
   res.errors = rd64(&ringer, VFU_DB_R_ERRORS);
@@ -1611,11 +1625,15 @@ static void apply_pattern(const struct pattern* p, struct opts* o) {
 
 /* The options only the vfu-doorbell ringer takes: how it writes, not what. */
 struct ringer_opts {
+  bool inline_mode;
+  bool poll_mmio;
   uint32_t mode;       /* VFU_DB_MODE_*: how the ringer delivers a write */
   unsigned timeout_ms; /* 0: the default */
 };
 
 static void apply_ringer_opts(const struct ringer_opts* rp, struct opts* o) {
+  o->inline_mode = rp->inline_mode;
+  o->poll_mmio = rp->poll_mmio;
   o->mode = rp->mode;
   if (rp->timeout_ms)
     o->timeout_ms = rp->timeout_ms;
@@ -1651,7 +1669,8 @@ static int run_region(bool cpu, unsigned r, uint32_t count, struct opts* o,
       "ringer: status=%u sent=%llu errors=%llu errno=%u max_lat=%.1f us%s%s\n",
       res.status, (unsigned long long)res.sent, (unsigned long long)res.errors,
       res.err_no, (double)res.max_lat_ns / 1e3,
-      res.timed_out ? "  TIMEOUT" : "", errno_hint(res.err_no));
+      res.timed_out ? "  TIMEOUT (possible deadlock)" : "",
+      errno_hint(res.err_no));
   printf("ringee: arrived=%llu bad=%llu seq_gaps=%llu seq_ooo=%llu "
          "regress=%llu\n",
          (unsigned long long)arrived, (unsigned long long)bad,
@@ -2088,7 +2107,9 @@ static bool ringer_spec(const char* arg, bool* cpu, struct ringer_opts* rp) {
     return false;
   }
   const char* mode;
-  if (!spec_allow(&sp, "ringer", "mode,timeout-ms") ||
+  if (!spec_allow(&sp, "ringer", "inline,poll-mmio,mode,timeout-ms") ||
+      !spec_flag(&sp, "inline", &rp->inline_mode) ||
+      !spec_flag(&sp, "poll-mmio", &rp->poll_mmio) ||
       !spec_value(&sp, "mode", &mode) || !spec_value(&sp, "timeout-ms", &v))
     return false;
   if (mode) {
@@ -2318,9 +2339,11 @@ static void usage(FILE* out) {
     "      force                 also allow a queue the guest driver owns\n"
     "\n"
     "  --ringer R[,opts]         [default: --ringer vfu-doorbell]  Who writes. One of:\n"
-    "      vfu-doorbell[,mode=M][,timeout-ms=N]  the ringer device\n"
-    "      cpu                                   the guest CPU stores through the mapped BAR\n"
+    "      vfu-doorbell[,inline][,poll-mmio][,mode=M][,timeout-ms=N]  the ringer device\n"
+    "      cpu                                                        the guest CPU stores through the mapped BAR\n"
     "    What each option means:\n"
+    "      inline                write from the ringer's BAR callback (can deadlock)\n"
+    "      poll-mmio             poll the ringer's STATUS register over MMIO (can deadlock)\n"
     "      mode=M                how the ringer delivers a write  [default: mode=sgl]. M is one of:\n"
     "                              sgl   vfu_addr_to_sgl + vfu_sgl_write: the address must be in the ringer's DMA table,\n"
     "                                    that is RAM, or another device's BAR when QEMU runs the ringer with x-peer-mmio=on;\n"
