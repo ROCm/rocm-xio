@@ -41,7 +41,7 @@ cmake -S tests/micro -B build-micro/ctest \
   -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:20261202 -DXIO_MICRO_COVERAGE=ON
 ctest --test-dir build-micro/ctest -L micro -j 8 --output-on-failure
 
-# The same without CTest, as one run: base, build, image, run, report.
+# The same without CTest, as one run, from base and build to the report.
 tests/micro/xio-micro all --guest-image xio-micro-guest:20261202 --coverage
 ```
 
@@ -53,7 +53,7 @@ tests/micro/xio-micro all --guest-image xio-micro-guest:20261202 --coverage
 
 | Test            | What                                                  |
 | --------------- | ----------------------------------------------------- |
-| `micro-setup`   | Fixture: `xio-micro setup`, which is base, build, image |
+| `micro-setup`   | Fixture: `xio-micro setup`: base, build, doorbell, image |
 | `micro-local-*` | One set of cases in the `local` tier, 12 sets         |
 | `micro-vm-*`    | Every case of one binary in a micro VM, 5 VMs         |
 | `micro-report`  | Fixture clean-up: `xio-micro report` over all sets    |
@@ -94,6 +94,7 @@ While working on a test, the steps are separate:
 ```bash
 X="tests/micro/xio-micro --guest-image xio-micro-guest:20261202"
 $X build                       # recompile the tests and the shim
+$X doorbell                    # rebuild the vfu-doorbell image, if it changed
 $X image                       # repack the tests segment
 $X run --tier local            # no VM
 $X run --tier vm --only xmt-doorbell --filter 'doorbell/keyed/*'
@@ -167,6 +168,12 @@ Every `index` and `keyed` case has a `doorbell-memory/` twin: the same kernel
 storing to host memory, compared byte for byte with the expected image, guard
 bytes included. The twin needs no ringee, so the kernel also runs in the `local`
 tier, under the race detector.
+
+The ringee and the ringer are not pulled. `xio-micro doorbell` builds their
+image from `tools/vfu-doorbell` of this checkout, the tree whose
+`vfu-doorbell.h` the tests compile against, so servers and tests are always of
+one register map. The image is named by the content of its sources and built
+again only when they change; `--doorbell-image` names another.
 
 **`xmt-nvme`** drives QEMU's emulated NVMe controller, which no guest driver
 binds, from user space. A kernel does what `src/endpoints/nvme-ep/nvme-ep.hip`

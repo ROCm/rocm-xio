@@ -21,13 +21,15 @@ Steps, each a subcommand, in the order `all` runs them:
 
   base    the kernel, its GPU modules and BusyBox, from a guest image
   build   the test binaries and the libraries they load, in the toolchain
+  doorbell  the image of the vfu-doorbell servers, from tools/vfu-doorbell
   image   the initramfs: base + libraries + firmware + tests
   run     one or both tiers; writes results and a JUnit file
   report  coverage and the summary, from the last run
 
 and three that `all` does not run:
 
-  setup   base, build and image, and the results of earlier sets removed:
+  setup   base, build, doorbell and image, and the results of earlier
+          sets removed:
           what CTest runs once before the sets (tests/micro/CMakeLists.txt)
   clean   remove the containers a run that was killed left behind
   images  print the images this tool is pinned to, a name=reference a
@@ -82,13 +84,14 @@ IMAGES = {
     "qemu": "docker.io/sbates130272/"
             "batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio"
             ":20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c",
-    # tools/vfu-doorbell of this repository, as vfu-doorbell-image.yml
-    # builds it on main: the commit tag, which does not move. The tests
-    # compile against tools/vfu-doorbell/vfu-doorbell.h, so move this when
-    # the register map there changes.
-    "doorbell": "ghcr.io/rocm/rocm-xio-vfu-doorbell"
-                ":9c0a78ce0b9f503041f44819f593fae609b5be54",
 }
+# The vfu-doorbell servers are not pulled: the doorbell step builds their
+# image from tools/vfu-doorbell of this checkout, whose header the tests
+# compile against, so the servers and the tests are of one register map.
+# The Dockerfile there pins the libvfio-user it builds on, which is the
+# one the QEMU image above has.
+DOORBELL_SOURCES = ("tools/vfu-doorbell", "kernel/vfu-dma")
+DOORBELL_DOCKERFILE = "tools/vfu-doorbell/Dockerfile"
 ROCJITSU_CONFIG = "/usr/local/share/rocjitsu/configs/gfx1250_mi455x.json"
 PC_COVERAGE_PLUGIN = "/usr/local/lib/librocjitsu_plugin_pc-coverage.so"
 QEMU_BIN = "/opt/qemu/bin/qemu-system-x86_64"
@@ -726,6 +729,48 @@ def tree_fingerprint(root):
         elif path.is_file():
             h.update(f"{rel} {sha256(path)}\n".encode())
     return h.hexdigest()
+
+
+def doorbell_tag():
+    """The image of the servers as this checkout has them: named by the
+    content of what it is built from, so one built from other sources is
+    never taken for it."""
+    h = hashlib.sha256()
+    for src in DOORBELL_SOURCES:
+        h.update(f"{src} {tree_fingerprint(REPO / src)}\n".encode())
+    return f"xio-micro-doorbell:{h.hexdigest()[:16]}"
+
+
+def have_image(ref):
+    return docker("image", "inspect", ref, check=False,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL).returncode == 0
+
+
+def step_doorbell(a):
+    """Build the image of the vfu-doorbell servers, unless one was named
+    or this checkout's is already there."""
+    ref = a.images["doorbell"]
+    if a.doorbell_image:
+        say(f"doorbell: {ref}, as asked for")
+        return
+    if have_image(ref) and not a.force:
+        say(f"doorbell: {ref} is there (--force rebuilds it)")
+        return
+    say(f"doorbell: building {ref} from {DOORBELL_SOURCES[0]}")
+    t0 = time.time()
+    # The Dockerfile wants the repository as its context and reads two
+    # directories of it: send those, not build-micro and the rest.
+    tar = subprocess.Popen(["tar", "-C", str(REPO), "-c", *DOORBELL_SOURCES],
+                           stdout=subprocess.PIPE)
+    build = docker("build", "-q", "-f", DOORBELL_DOCKERFILE, "-t", ref, "-",
+                   stdin=tar.stdout, check=False, stdout=subprocess.PIPE,
+                   stderr=subprocess.STDOUT, text=True)
+    tar.stdout.close()
+    if tar.wait() != 0 or build.returncode != 0:
+        die("the vfu-doorbell image did not build:\n"
+            + "\n".join(build.stdout.splitlines()[-30:]))
+    say(f"doorbell: built in {time.time() - t0:.0f}s")
 
 
 def step_image(a):
@@ -1400,6 +1445,9 @@ def step_run(a):
     tiers = ["local", "vm"] if a.tier == "all" else [a.tier]
     if "vm" in tiers:
         check_image(a, info["binaries"])
+        if not have_image(a.images["doorbell"]):
+            die(f"there is no image {a.images['doorbell']}: run the "
+                "doorbell step, or name one with --doorbell-image")
         if not os.path.exists("/dev/kvm"):
             die("the vm tier needs /dev/kvm")
         if a.shim and not (a.work / "build/shim/posted.so").exists():
@@ -1894,9 +1942,9 @@ def main():
     p = argparse.ArgumentParser(
         prog="xio-micro", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("step", choices=["base", "build", "image", "run",
-                                    "report", "all", "setup", "clean",
-                                    "images"])
+    p.add_argument("step", choices=["base", "build", "doorbell", "image",
+                                    "run", "report", "all", "setup",
+                                    "clean", "images"])
     p.add_argument("--work", type=Path, default=REPO / "build-micro",
                    help="where everything is written (default: build-micro)")
     p.add_argument("--guest-image", default=os.environ.get("XMT_GUEST_IMAGE"),
@@ -1922,6 +1970,9 @@ def main():
     for name, ref in IMAGES.items():
         p.add_argument(f"--{name}-image", default=os.environ.get(
             f"XMT_{name.upper()}_IMAGE", ref), help=f"default: {ref}")
+    p.add_argument("--doorbell-image", default=os.environ.get(
+        "XMT_DOORBELL_IMAGE"), help="default: built by the doorbell step "
+                                    "from tools/vfu-doorbell")
     g = p.add_argument_group("run")
     g.add_argument("--tier", choices=["local", "vm", "all"], default="all")
     g.add_argument("--only", help="binaries to run, comma-separated globs")
@@ -1959,6 +2010,7 @@ def main():
     a.work = a.work.resolve()
     a.results = a.work / "results"
     a.images = {n: getattr(a, f"{n}_image") for n in IMAGES}
+    a.images["doorbell"] = a.doorbell_image or doorbell_tag()
     if a.step == "images":
         print(f"guest={GUEST_REF}")
         for name, ref in a.images.items():
@@ -1973,16 +2025,19 @@ def main():
     ok = True
     steps = [a.step]
     if a.step == "all":
-        steps = ["base", "build", "image", "run", "report"]
+        steps = ["base", "build", "doorbell", "image", "run", "report"]
     elif a.step == "setup":
         # With --tier local there is no VM to make an image for.
-        steps = ["build"] if a.tier == "local" else ["base", "build", "image"]
+        steps = ["build"] if a.tier == "local" else \
+            ["base", "build", "doorbell", "image"]
         shutil.rmtree(a.results, ignore_errors=True)
     for step in steps:
         if step == "base":
             step_base(a)
         elif step == "build":
             step_build(a)
+        elif step == "doorbell":
+            step_doorbell(a)
         elif step == "image":
             step_image(a)
         elif step == "run":
