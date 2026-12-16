@@ -347,6 +347,8 @@ void Backend::bnxt_initialize_gpu_qp() {
   host_qp_->bnxt_sq_.id = qp_->qp_num;
   host_qp_->bnxt_sq_.msntbl = bnxt_qp_->msntbl;
   host_qp_->bnxt_sq_.msn_tbl_sz = bnxt_qp_->msn_tbl_sz;
+  // Seed GPU-side send-PSN tracking: the MSN table is filled from sq->psn.
+  host_qp_->bnxt_sq_.psn = local_psn_;
   host_qp_->bnxt_sq_.psn_sz_log2 = static_cast<uint32_t>(
     std::log2(bnxt_qp_->sq_psn_sz));
   host_qp_->bnxt_sq_.mtu = ibv_mtu_to_int(port_attr_.active_mtu);

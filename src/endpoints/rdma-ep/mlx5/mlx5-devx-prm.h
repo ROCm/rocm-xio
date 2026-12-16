@@ -98,7 +98,9 @@ struct mlx5_ifc_qpc_bits {
   uint8_t reserved_at_38b[0x2];
   uint8_t retry_count[0x3];
   uint8_t rnr_retry[0x3];
-  uint8_t reserved_at_393[0x55];
+  uint8_t reserved_at_393[0x35];
+  uint8_t next_send_psn[0x18];
+  uint8_t reserved_at_3e0[0x8];
   uint8_t cqn_snd[0x18];
 
   uint8_t reserved_at_400[0x88];

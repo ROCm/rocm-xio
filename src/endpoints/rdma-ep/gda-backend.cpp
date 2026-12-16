@@ -23,6 +23,7 @@
 #include "queue-pair.hpp"
 #include "rdma-common.h"
 #include "rdma-topology.hpp"
+#include "xio-env.h"
 #include "xio-rdma-check.h"
 #include "xio.h"
 
@@ -43,6 +44,9 @@ namespace rdma_ep {
   _XIO_CHECK_NNULL("rdma_ep", (expr), (msg), abort())
 
 Backend::Backend(const BackendConfig& config) : config_(config) {
+  // Configurable local initial send PSN (default 0), masked to 24 bits.
+  local_psn_ = static_cast<uint32_t>(xio::getEnvInt("ROCXIO_LOCAL_PSN", 0)) &
+               0xFFFFFFu;
 }
 
 Backend::~Backend() {
@@ -415,7 +419,7 @@ void Backend::setup_qp_loopback() {
   DestInfo loopback;
   loopback.lid = port_attr_.lid;
   loopback.qpn = qp_->qp_num;
-  loopback.psn = 0;
+  loopback.psn = local_psn_;
   loopback.gid = local_gid_;
 
   modify_qp_reset_to_init();
@@ -486,7 +490,7 @@ void Backend::modify_qp_rtr_to_rts() {
   memset(&attr, 0, sizeof(attr));
 
   attr.qp_state = IBV_QPS_RTS;
-  attr.sq_psn = 0;
+  attr.sq_psn = local_psn_;
   attr.timeout = 14;
   attr.retry_cnt = 7;
   attr.rnr_retry = 7;
@@ -673,7 +677,7 @@ DestInfo Backend::get_local_dest_info() const {
   if (devx_)
     info.qpn = mlx5_devx_qpn();
 #endif
-  info.psn = 0;
+  info.psn = local_psn_;
   info.gid = local_gid_;
   return info;
 }

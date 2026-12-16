@@ -320,6 +320,8 @@ void Backend::ernic_initialize_gpu_qp() {
   host_qp_->ernic_sq_.qpn = qp_->qp_num;
   host_qp_->ernic_sq_.qp_handle = ernic_qp_->qp_handle;
   host_qp_->ernic_sq_.mtu = ibv_mtu_to_int(port_attr_.active_mtu);
+  // Keep the GPU-side send-PSN counter aligned with the QP's send PSN.
+  host_qp_->ernic_sq_.psn = local_psn_;
 
   if (ernic_qp_->uar_ptr) {
     hipError_t herr = hipHostRegister(ernic_qp_->uar_ptr, getpagesize(),

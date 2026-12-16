@@ -224,6 +224,7 @@ private:
   union ibv_gid local_gid_ {};
   int port_{1};
   int gid_index_{0};
+  uint32_t local_psn_{0};
 
   struct ibv_cq* cq_{nullptr};
   struct ibv_qp* qp_{nullptr};

@@ -17,13 +17,14 @@
 #include "xio-test-assert.h"
 
 int test_exchange_msg_wire_layout() {
-  ASSERT_EQ(sizeof(xio::ExchangeMsg), 36u);
+  ASSERT_EQ(sizeof(xio::ExchangeMsg), 40u);
   ASSERT_EQ(offsetof(xio::ExchangeMsg, qpn), 0u);
   ASSERT_EQ(offsetof(xio::ExchangeMsg, rkey), 4u);
   ASSERT_EQ(offsetof(xio::ExchangeMsg, lid), 8u);
   ASSERT_EQ(offsetof(xio::ExchangeMsg, pad), 10u);
   ASSERT_EQ(offsetof(xio::ExchangeMsg, remote_addr), 12u);
   ASSERT_EQ(offsetof(xio::ExchangeMsg, gid), 20u);
+  ASSERT_EQ(offsetof(xio::ExchangeMsg, psn), 36u);
   ASSERT_EQ(xio::TCP_EXCHANGE_PORT, static_cast<uint16_t>(18515));
   return 0;
 }
@@ -38,12 +39,14 @@ int test_exchange_msg_field_access() {
   for (unsigned i = 0; i < sizeof(msg.gid); i++) {
     msg.gid[i] = static_cast<uint8_t>(i);
   }
+  msg.psn = 0x010203u;
 
   ASSERT_EQ(msg.qpn, 0x11223344u);
   ASSERT_EQ(msg.rkey, 0xaabbccddu);
   ASSERT_EQ(msg.lid, 0x55aau);
   ASSERT_EQ(msg.remote_addr, 0x0102030405060708ULL);
   ASSERT_EQ(msg.gid[15], static_cast<uint8_t>(15));
+  ASSERT_EQ(msg.psn, 0x010203u);
   return 0;
 }
 
