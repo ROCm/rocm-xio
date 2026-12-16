@@ -904,26 +904,19 @@ __device__ __forceinline__ void put_signal_counter_impl(
    */
   if constexpr (PUT_EN && (SIGNAL_EN || COUNTER_EN)) {
     constexpr bool both = SIGNAL_EN && COUNTER_EN;
-    // Header, copy and signal, no wait block.
-    constexpr uint32_t fused_dwords_expected = CopyWaitSignalMI4Dwords(false,
-                                                                       true);
-    constexpr size_t fused_bytes = fused_dwords_expected * sizeof(uint32_t);
-    constexpr size_t space_required = fused_bytes +
-                                      ((both) ? sizeof(SDMA_PKT_ATOMIC) : 0);
-    uint64_t offset = 0;
-    auto base = handle.ReserveQueueSpace(space_required, offset, state);
-    uint64_t pendingWptr = base;
-
     uint64_t* fused_addr = SIGNAL_EN ? signal : counter;
     auto ws_pkt = CreateCopyWaitSignalPacketMI4(src, dst, size, fused_addr, 1,
                                                 false, nullptr, 0, 0);
     uint32_t fused_dwords[COPY_WAIT_SIGNAL_MI4_DWORDS];
     const uint32_t num_fused = CompactCopyWaitSignalMI4(ws_pkt, fused_dwords);
-    // The ring slot was reserved for fused_bytes. A shorter or longer packet
-    // (a null signal address clears the signal bit) would leave committedWptr
-    // behind the next producer's base, or overwrite its slot.
-    assert(num_fused == fused_dwords_expected &&
-           "put_signal_counter_impl: fused packet size differs from reserved");
+    // Reserve what is placed. A null signal address clears the signal bit and
+    // the packet is shorter: a slot reserved for the longer form would leave
+    // committedWptr behind the next producer's base.
+    const size_t space_required = num_fused * sizeof(uint32_t) +
+                                  (both ? sizeof(SDMA_PKT_ATOMIC) : 0);
+    uint64_t offset = 0;
+    const auto base = handle.ReserveQueueSpace(space_required, offset, state);
+    uint64_t pendingWptr = base;
     handle.placeDwords(fused_dwords, num_fused, pendingWptr, offset);
     offset = 0;
 
