@@ -42,3 +42,10 @@ xio_add_test(
 if(NOT XIO_SDMA_OSS7)
   target_compile_definitions(test-sdma-oss7-fused-copy PRIVATE XIO_SDMA_OSS7=1)
 endif()
+
+xio_add_test(
+  NAME test-sdma-queue-type
+  SOURCE test-sdma-queue-type.cpp
+  LABELS unit sdma
+  TIMEOUT 30
+)

@@ -48,8 +48,8 @@ struct SdmaQueueInfo {
                            code. */
   int srcDeviceId;    /**< Source HIP device ID. */
   int dstDeviceId;    /**< Destination HIP device ID. */
-  uint32_t engineId;  /**< XGMI-optimal SDMA engine ID
-                           for this GPU pair. */
+  uint32_t engineId;  /**< Requested SDMA engine ID. With direct KFD scheduling,
+                           KFD chooses the PCIe engine for the queue. */
   int channelIdx;     /**< Channel index within the
                            connection (0-based). */
 };

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "amdgpu-sdma-queue.h"
 #include "anvil.hpp"
 #include "internal/sdma-peer-engine.h"
 #include "xio.h"
@@ -243,12 +244,10 @@ SdmaQueue::SdmaQueue(int localDeviceId, int remoteDeviceId,
   CHECK_HIP_ERROR(hipGetDevice(&originalDeviceId));
 
   uint32_t localNodeId;
-  hsa_status_t status = hsa_agent_get_info(localAgent, HSA_AGENT_INFO_NODE,
-                                           &localNodeId);
-  if (status != HSA_STATUS_SUCCESS) {
-    printf("Failure to get device info: 0x%x", status);
-    // return status;
-  }
+  CHECK_HSA_ERROR(
+    hsa_agent_get_info(localAgent, HSA_AGENT_INFO_NODE, &localNodeId));
+  std::ifstream policy("/sys/module/amdgpu/parameters/sched_policy");
+  const auto queue_type = select_sdma_queue_type(policy, localNodeId, engineId);
 
   // Allocate SDMA queue buffer
   if (allocateOnHost) {
@@ -290,9 +289,8 @@ SdmaQueue::SdmaQueue(int localDeviceId, int remoteDeviceId,
                 << std::endl;
     }
     HSAKMT_STATUS createStatus = hsaKmtCreateQueueExt(
-      localNodeId, HSA_QUEUE_SDMA_BY_ENG_ID, DEFAULT_QUEUE_PERCENTAGE,
-      DEFAULT_PRIORITY, engineId, queueBuffer_, xio::sdma_ep::SDMA_QUEUE_SIZE,
-      nullptr, &queue_);
+      localNodeId, queue_type, DEFAULT_QUEUE_PERCENTAGE, DEFAULT_PRIORITY,
+      engineId, queueBuffer_, xio::sdma_ep::SDMA_QUEUE_SIZE, nullptr, &queue_);
     if (SdmaDebugEnabled()) {
       std::cout << "SDMA_DEBUG create_queue_status=" << createStatus
                 << std::endl;
