@@ -142,7 +142,7 @@ xio_micro_set(local twogpu xmt-twogpu "twogpu/*")
 # ---- vm tier: a VM for each binary -----------------------------------
 # A set smaller than a binary would cost a VM boot, 7 to 12 s, each.
 if(XIO_MICRO_VM)
-  foreach(_bin smoke queue doorbell nvme twogpu)
+  foreach(_bin smoke queue doorbell nvme twogpu sdma)
     xio_micro_set(vm ${_bin} xmt-${_bin})
   endforeach()
 endif()

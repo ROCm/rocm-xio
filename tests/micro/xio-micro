@@ -632,6 +632,16 @@ fi
 # The register map of the vfu-doorbell servers, from the tool itself.
 flags="$flags -I/src/tests/micro/include -I/src/tools/vfu-doorbell"
 flags="$flags -I/build/generated"
+# The binaries that drive an endpoint's host side compile its sources in
+# (hipcc takes them as more translation units of one binary, with -fgpu-rdc)
+# and link what they call into: the HSA runtime and the thunk it needs
+# ROCm's own copies of libdrm and libnuma for, which are in $ROCM/lib/
+# rocm_sysdeps/lib. The SDMA packets of gfx1250 are the OSS7 ones.
+sysdeps=$ROCM/lib/rocm_sysdeps/lib
+sdma_flags="-I/src/src/endpoints/sdma-ep"
+[ "$ARCH" = gfx1250 ] && sdma_flags="$sdma_flags -DXIO_SDMA_OSS7=1"
+sdma_srcs="/src/src/endpoints/sdma-ep/anvil.hip /src/src/endpoints/sdma-ep/sdma-ep.hip /src/src/endpoints/sdma-ep/sdma-host-queue.hip /src/src/common/xio-common.hip /src/src/common/xio-env.cpp"
+sdma_libs="-lhsakmt -lhsa-runtime64 -L$sysdeps -ldrm -ldrm_amdgpu -lnuma -ldl"
 flags="$flags -I/src/src/include -I/src/src/common"
 if [ "$COVERAGE" = ON ]; then
   # Host code only: device code has no profile runtime to link against.
@@ -645,7 +655,13 @@ fi
 pids=""
 for src in /src/tests/micro/cases/xmt-*.hip; do
   name=$(basename $src .hip)
-  hipcc $flags -o /build/bin/$name $src -lpthread > /build/log/$name.log 2>&1 &
+  extra_flags=; extra_srcs=; extra_libs=
+  case $name in
+    xmt-sdma)
+      extra_flags=$sdma_flags; extra_srcs=$sdma_srcs; extra_libs=$sdma_libs ;;
+  esac
+  hipcc $flags $extra_flags -o /build/bin/$name $src $extra_srcs $extra_libs \
+    -lpthread > /build/log/$name.log 2>&1 &
   pids="$pids $!:$name"
 done
 # The shim the device servers of a micro VM are started under.
@@ -666,7 +682,7 @@ for job in $pids; do
 done
 [ $failed = 0 ]
 # Every library the binaries load, and the two HIP opens at run time.
-export LD_LIBRARY_PATH=$ROCM/lib
+export LD_LIBRARY_PATH=$ROCM/lib:$sysdeps
 libs=$(ldd /build/bin/* $ROCM/lib/libamdhip64.so \
   $ROCM/lib/libhsa-runtime64.so | awk '/=> \//{print $3}' | sort -u)
 : > /build/libdirs
@@ -1669,9 +1685,11 @@ def gpu_coverage(info, runs):
     the local tier, against the kernels each binary defines, and what its
     race detector found. Also the local runs that left no such records."""
     out, unobserved = {}, []
-    # Only the binaries the local tier ran: one that `run --only` left out
-    # would show every kernel it has as never run.
-    observed = {r["binary"] for r in runs if r["tier"] == "local"}
+    # Only the binaries the local tier ran something of: one that `run
+    # --only` left out, or whose cases the local tier all skips (they need
+    # a VM), would show every kernel it has as never run.
+    observed = {r["binary"] for r in runs if r["tier"] == "local"
+                and any(c["status"] == "pass" for c in r["cases"])}
     for binary, defined in info["kernels"].items():
         if binary not in observed:
             continue

@@ -27,3 +27,25 @@ vm hang doorbell/event/w8/s8/*/g1x64/* rocjitsu: multi-lane store to adjacent BA
 # The same refusal for one lane storing 4 bytes at an address that is not a
 # multiple of 4 ("refusing to reach 0xfe602002+4").
 vm hang doorbell/rejected/between-registers rocjitsu: unaligned store to a BAR never retires
+
+# A GPU kernel's store to the doorbell of its own GPU never retires on the
+# emulated GPU. A kernel that submits to an SDMA queue as sdma-ep does puts the
+# packets on the ring and updates the write pointer, then hangs in the doorbell
+# store; nothing is copied and the emulator logs nothing. sdma/dev/* runs the
+# same device code with the doorbell moved to host memory and rung by the host.
+vm hang sdma/kernel-doorbell/* rocjitsu: a kernel's store to its own GPU's doorbell never retires
+
+# On gfx1250 a kernel that puts a copy with a signal or a counter (putSignal,
+# putCounter, putSignalCounter) emits one COPY_LINEAR_WAIT_SIGNAL_MI4 packet of
+# 19 dwords, whose unused wait block is zero. The engine takes that block for a
+# copy of no bytes from address 0 to address 0: amdgpu logs a "no-retry page
+# fault ... in page starting at address 0x0" and the process is killed with
+# signal 11. #238 compacts the packet. With it the copy is made and the page
+# fault is gone, but the signal and the counter are never written (0 where 1
+# is expected, with them in device or host memory), so these cases still fail
+# and the lines are for the failure that remains. The same packets in a plain
+# copy followed by a signal (sdma/dev/put-then-signal/*) work.
+vm hang sdma/dev/put-signal/* sdma: fused copy-and-signal packet faults the engine at address 0 (#238)
+vm hang sdma/dev/put-counter/* sdma: fused copy-and-counter packet faults the engine at address 0 (#238)
+vm hang sdma/dev/put-signal-counter/* sdma: fused copy, signal and counter packet faults the engine at address 0 (#238)
+
