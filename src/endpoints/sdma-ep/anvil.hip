@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "anvil.hpp"
+#include "internal/sdma-peer-engine.h"
 #include "xio.h"
 
 namespace anvil {
@@ -694,9 +695,6 @@ static std::string engineIdToString(std::optional<uint32_t> engineId) {
   return engineId ? std::to_string(*engineId) : "none";
 }
 
-// HsaIoLinkProperties::RecSdmaEngIdMask is a uint32_t bitmask.
-static constexpr uint32_t kRecSdmaEngMaskBits = 32;
-
 std::optional<uint32_t> AnvilLib::getRecommendedSdmaEngineId(
   int srcDeviceId, int dstDeviceId, std::optional<uint32_t> fallbackEngineId) {
   if (srcDeviceId == dstDeviceId) {
@@ -739,29 +737,17 @@ std::optional<uint32_t> AnvilLib::getRecommendedSdmaEngineId(
       continue;
     }
 
-    uint32_t mask = link.RecSdmaEngIdMask;
     if (SdmaDebugEnabled()) {
       std::cout << "SDMA_DEBUG recommended_engine_link"
                 << " srcNodeId=" << srcNodeId << " dstNodeId=" << dstNodeId
                 << " ioLinkType=" << link.IoLinkType
                 << " weight=" << link.Weight << " recSdmaEngIdMask=0x"
-                << std::hex << mask << std::dec
+                << std::hex << link.RecSdmaEngIdMask << std::dec
                 << " fallbackEngineId=" << engineIdToString(fallbackEngineId)
                 << std::endl;
     }
 
-    if (mask == 0) {
-      return fallbackEngineId;
-    }
-    if (fallbackEngineId && *fallbackEngineId < kRecSdmaEngMaskBits &&
-        (mask & (1u << *fallbackEngineId)) != 0) {
-      return fallbackEngineId;
-    }
-    for (uint32_t engineId = 0; engineId < kRecSdmaEngMaskBits; ++engineId) {
-      if ((mask & (1u << engineId)) != 0) {
-        return engineId;
-      }
-    }
+    return select_peer_engine(link, nodeProps.NumSdmaEngines, fallbackEngineId);
   }
 
   if (SdmaDebugEnabled()) {
