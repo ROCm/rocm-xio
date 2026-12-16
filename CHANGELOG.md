@@ -30,6 +30,14 @@
   to a peer at the system-scope fence that follows: the one in `XioComDoorbell`
   and `ringDoorbell`, a release-ordered system-scope atomic store, or `Fence =
   true`. Code that enqueued with no fence and no doorbell must add one.
+- `rdma-ep`: dma-buf memory registration no longer depends on the kernel
+  config alone. Kernels from 7.1 removed `CONFIG_DMABUF_MOVE_NOTIFY`, which
+  made the old scan conclude that dma-buf was unsupported and left GPU memory
+  unregistered. When the scan cannot confirm support, the first registration
+  attempts it and keeps the result. `reg_mr()` falls back to plain
+  registration when the attempt fails, skips the attempt for host memory, and
+  `QueuePair` reports a failed registration instead of crashing on a null
+  region. BNXT keeps its non-dma-buf CQ path until support is confirmed.
 
 ### Removed
 

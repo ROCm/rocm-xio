@@ -7,6 +7,7 @@
 
 #include "ibv-wrapper.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 
@@ -29,9 +30,30 @@ namespace {
 using xio_rdma::dlsym_load_prefixed;
 using xio_rdma::dlsym_load_prefixed_optional;
 
+/* True when ptr is host memory, using the same HIP pointer-attribute query
+ * the allocation free-path uses to tell host from device memory. A query
+ * that fails or is inconclusive returns false, so callers keep their
+ * device-memory behavior. */
+bool is_host_memory(void* ptr) {
+  hipPointerAttribute_t attr = {};
+  if (hipPointerGetAttributes(&attr, ptr) != hipSuccess)
+    return false;
+  return attr.type == hipMemoryTypeHost;
+}
+
+int export_dmabuf_fd(const void* ptr, size_t size, int* fd, uint64_t* offset) {
+  return static_cast<int>(xio::exportDmabuf(ptr, size, fd, offset));
+}
+
+void close_dmabuf_fd(int fd) {
+  (void)xio::closeDmabuf(fd);
+}
+
 } // anonymous namespace
 
 IBVWrapper::IBVWrapper() {
+  hooks_ = {&is_host_memory, &export_dmabuf_fd, &close_dmabuf_fd};
+
 #ifdef RDMA_CORE_LIB_DIR
   ibv_handle_ = dlopen(RDMA_CORE_LIB_DIR "/libibverbs.so", RTLD_NOW);
 #endif
@@ -65,53 +87,104 @@ IBVWrapper::~IBVWrapper() {
 
 void IBVWrapper::init_dmabuf_support_flag() {
   if (!dmabuf_enabled_) {
-    dmabuf_is_supported_ = 0;
+    dmabuf_verdict_.store(DMABUF_UNSUPPORTED);
     return;
   }
 
   if (!funcs_.reg_dmabuf_mr) {
-    dmabuf_is_supported_ = 0;
+    dmabuf_verdict_.store(DMABUF_UNSUPPORTED);
     return;
   }
 
-  const char kernel_opt1[] = "CONFIG_DMABUF_MOVE_NOTIFY=y";
-  const char kernel_opt2[] = "CONFIG_PCI_P2PDMA=y";
-  int found_opt1 = 0;
-  int found_opt2 = 0;
   struct utsname utsname;
   char kernel_conf_file[128];
-  char buf[256];
 
   if (uname(&utsname) == -1) {
-    dmabuf_is_supported_ = 0;
+    /* Cannot predict from config: stay UNDECIDED - the first dma-buf
+     * registration decides (resolve_dmabuf_verdict). */
+    fprintf(stderr, "rdma_ep: dma-buf: uname failed; will probe at first "
+                    "registration\n");
     return;
   }
 
   snprintf(kernel_conf_file, sizeof(kernel_conf_file), "/boot/config-%s",
            utsname.release);
-  FILE* fp = fopen(kernel_conf_file, "r");
-  if (!fp) {
-    dmabuf_is_supported_ = 0;
+
+  if (dmabuf_scan_config(kernel_conf_file) == DMABUF_SUPPORTED) {
+    dmabuf_verdict_.store(DMABUF_SUPPORTED);
+    fprintf(stderr, "rdma_ep: dma-buf enabled by config fast path (%s)\n",
+            kernel_conf_file);
     return;
   }
 
-  while (fgets(buf, sizeof(buf), fp)) {
-    if (strstr(buf, kernel_opt1))
-      found_opt1 = 1;
-    if (strstr(buf, kernel_opt2))
-      found_opt2 = 1;
-    if (found_opt1 && found_opt2) {
-      dmabuf_is_supported_ = 1;
-      fclose(fp);
-      return;
-    }
-  }
-  fclose(fp);
-  dmabuf_is_supported_ = 0;
+  /* Config scan inconclusive (file absent, option =n, or symbols renamed/
+   * removed - kernels >= 7.1 dropped CONFIG_DMABUF_MOVE_NOTIFY because the
+   * feature is always built in): stay UNDECIDED. The first dma-buf
+   * registration attempts reg_dmabuf_mr once and latches the verdict from
+   * the errno (resolve_dmabuf_verdict). */
+  fprintf(stderr,
+          "rdma_ep: dma-buf config scan inconclusive (%s); will "
+          "probe at first registration\n",
+          kernel_conf_file);
 }
 
 int IBVWrapper::is_dmabuf_supported() {
-  return dmabuf_is_supported_;
+  /* UNDECIDED normalizes to "attempt allowed": every caller carries a
+   * runtime fallback (or a diagnosable throw), and the attempt is the
+   * discovery mechanism. Only a confirmed 0 reads negative; an
+   * uninitialized wrapper must never answer "attempt allowed". */
+  return dmabuf_accessor_value(dmabuf_verdict_.load(), is_initialized);
+}
+
+int IBVWrapper::is_dmabuf_confirmed() {
+  /* Only a CONFIRMED SUPPORTED verdict (config fast path or a successful
+   * probe) unlocks the dma-buf attempt - bnxt's CQ path uses this so
+   * UNDECIDED systems keep today's behavior exactly. */
+  return (is_initialized && dmabuf_verdict_.load() == DMABUF_SUPPORTED) ? 1 : 0;
+}
+
+/* Latch the dma-buf verdict from one reg_dmabuf_mr outcome (the only
+ * writer of verdict transitions outside init). Callers must capture errno
+ * immediately after the call and pass it here (errno fidelity: no
+ * intervening libc call may clobber it). Logging is gated on the latch
+ * outcome: decisive events log once (CAS-gated) and name the device
+ * (without the name, mixed-box demotions are undiagnosable in the field);
+ * caller-side failures log per occurrence (bounded: registration is a
+ * setup-time event). Export-failure branches NEVER call this (an HSA
+ * status is not an errno; per-buffer condition, not a capability). */
+void IBVWrapper::resolve_dmabuf_verdict(struct ibv_mr* mr, int err,
+                                        struct ibv_pd* pd) {
+  const char* dev = "?";
+  if (pd != nullptr && pd->context != nullptr && pd->context->device != nullptr)
+    dev = pd->context->device->name;
+  switch (dmabuf_verdict_.decide(mr != nullptr, err)) {
+    case DMABUF_OUTCOME_LATCHED_SUPPORTED:
+      fprintf(stderr,
+              "rdma_ep: dma-buf probe succeeded on %s - enabled "
+              "(verdict latched)\n",
+              dev);
+      break;
+    case DMABUF_OUTCOME_LATCHED_UNSUPPORTED:
+      fprintf(stderr,
+              "rdma_ep: dma-buf probe on %s: kernel/provider says "
+              "no (errno %d) - disabled, callers fall back\n",
+              dev, err);
+      break;
+    case DMABUF_OUTCOME_DEMOTED:
+      fprintf(stderr,
+              "rdma_ep: dma-buf refused on %s (errno %d) - demoting "
+              "enabled verdict; callers fall back\n",
+              dev, err);
+      break;
+    default:
+      if (mr == nullptr &&
+          dmabuf_classify_errno(err) == DMABUF_ERRNO_NOT_DECISIVE)
+        fprintf(stderr,
+                "rdma_ep: dma-buf registration failed on %s (errno "
+                "%d) - not a capability verdict; verdict unchanged\n",
+                dev, err);
+      break;
+  }
 }
 
 int IBVWrapper::init_function_table() {
@@ -209,22 +282,41 @@ int IBVWrapper::dealloc_pd(struct ibv_pd* pd) {
 
 struct ibv_mr* IBVWrapper::reg_mr(struct ibv_pd* pd, void* addr, size_t length,
                                   int access) {
-  if (is_dmabuf_supported()) {
-    struct ibv_mr* mr;
+  /* dma-buf export is device-memory only: for a host pointer the attempt
+   * can only fail (and log) on every registration, so skip it - host
+   * buffers go straight to the plain path below, exactly as a failed
+   * export would have left them. An inconclusive pointer query keeps the
+   * attempt, so device-memory behavior is unchanged. */
+  if (is_dmabuf_supported() && !hooks_.is_host_memory(addr)) {
+    struct ibv_mr* mr = nullptr;
     uint64_t offset = 0;
     int fd = 0;
 
-    hsa_status_t status = xio::exportDmabuf(addr, length, &fd, &offset);
-    if (status != HSA_STATUS_SUCCESS) {
+    int status = hooks_.export_fd(addr, length, &fd, &offset);
+    if (status == 0) {
+      mr = funcs_.reg_dmabuf_mr(pd, offset, length, (uint64_t)addr, fd, access);
+      int reg_err = (mr == nullptr) ? errno : 0;
+      if (mr != nullptr) {
+        dmabuf_fd_map_[(uintptr_t)mr] = fd;
+      } else {
+        /* The exported fd is ours until an MR exists: release it (the same
+         * closer dereg_mr uses for these HSA-provenance fds). */
+        hooks_.close_fd(fd);
+      }
+      resolve_dmabuf_verdict(mr, reg_err, pd);
+      if (mr != nullptr)
+        return mr;
+      /* The dma-buf attempt failed - fall through to the plain path
+       * WITHIN THE SAME CALL. On UNDECIDED systems where dma-buf fails but
+       * plain reg works, this preserves today's verdict-0 behavior instead
+       * of failing the registration (QueuePair has no second chance). */
+    } else {
+      /* Per-buffer, GPU-side condition (e.g. VMM-mapped memory for the HSA
+       * export): NEVER a kernel capability verdict - no resolve here (an
+       * HSA status is not an errno), verdict unchanged; fall through to
+       * the plain path. */
       fprintf(stderr, "rdma_ep: exportDmabuf failed: %d\n", status);
-      return nullptr;
     }
-
-    mr = funcs_.reg_dmabuf_mr(pd, offset, length, (uint64_t)addr, fd, access);
-    if (mr)
-      dmabuf_fd_map_[(uintptr_t)mr] = fd;
-
-    return mr;
   }
 
   int is_access_const = __builtin_constant_p(
@@ -239,8 +331,12 @@ struct ibv_mr* IBVWrapper::reg_mr(struct ibv_pd* pd, void* addr, size_t length,
 struct ibv_mr* IBVWrapper::reg_dmabuf_fd(struct ibv_pd* pd, void* addr,
                                          size_t length, int fd, int access) {
   if (!funcs_.reg_dmabuf_mr)
-    return nullptr;
-  return funcs_.reg_dmabuf_mr(pd, 0, length, (uint64_t)addr, fd, access);
+    return nullptr; /* no resolve: stale-errno trap (symbol missing) */
+  struct ibv_mr* mr = funcs_.reg_dmabuf_mr(pd, 0, length, (uint64_t)addr, fd,
+                                           access);
+  int reg_err = (mr == nullptr) ? errno : 0;
+  resolve_dmabuf_verdict(mr, reg_err, pd);
+  return mr;
 }
 
 struct ibv_mr* IBVWrapper::reg_mr_host(struct ibv_pd* pd, void* addr,
@@ -254,12 +350,14 @@ struct ibv_mr* IBVWrapper::reg_mr_host(struct ibv_pd* pd, void* addr,
 }
 
 int IBVWrapper::dereg_mr(struct ibv_mr* mr) {
-  if (is_dmabuf_supported()) {
-    auto it = dmabuf_fd_map_.find((uintptr_t)mr);
-    if (it != dmabuf_fd_map_.end()) {
-      xio::closeDmabuf(it->second);
-      dmabuf_fd_map_.erase(it);
-    }
+  /* Unconditional fd-map cleanup: with demotion, map entries can outlive
+   * a SUPPORTED verdict - the old verdict-gated cleanup would skip fd
+   * closure and leak (a latch-then-success interleaving makes this
+   * mandatory, not just correct). A map miss is a cheap no-op. */
+  auto it = dmabuf_fd_map_.find((uintptr_t)mr);
+  if (it != dmabuf_fd_map_.end()) {
+    hooks_.close_fd(it->second);
+    dmabuf_fd_map_.erase(it);
   }
   return funcs_.dereg_mr(mr);
 }

@@ -11,10 +11,12 @@
 #ifndef ROCM_XIO_IBV_WRAPPER_HPP
 #define ROCM_XIO_IBV_WRAPPER_HPP
 
+#include <atomic>
 #include <map>
 
 #include <sys/types.h>
 
+#include "dmabuf-verdict.hpp"
 #include "ibv-core.hpp"
 
 namespace xio {
@@ -32,10 +34,22 @@ public:
   bool is_initialized{false}; /**< true when required symbols are resolved. */
 
   /**
-   * @brief Check whether DMA-BUF memory registration is available.
-   * @return 1 if supported and enabled, 0 if unavailable, -1 on error.
+   * @brief Check whether DMA-BUF memory registration may be attempted.
+   * @return 1 if supported, enabled, or still UNDECIDED (callers may
+   *         attempt; the verdict latches at the first decisive outcome and
+   *         callers carry fallback); 0 if unavailable (disabled, missing
+   *         symbol, uninitialized, or kernel/provider reported no support).
    */
   int is_dmabuf_supported();
+
+  /**
+   * @brief Check whether DMA-BUF support is CONFIRMED.
+   * @return 1 only on a confirmed SUPPORTED verdict (config fast path or a
+   *         successful probe); 0 while UNDECIDED or UNSUPPORTED. Used by
+   *         consumers with no safe dma-buf fallback while undecided (bnxt's
+   *         CQ umem path).
+   */
+  int is_dmabuf_confirmed();
 
   /**
    * @brief Forward to ibv_get_device_list().
@@ -276,10 +290,29 @@ private:
   struct ibv_funcs_t funcs_ {};
   void* ibv_handle_{nullptr};
 
+  /** What reg_mr() needs from the GPU runtime. Set up by the constructor;
+   *  a unit test replaces them so that it needs no GPU. */
+  struct DmabufHooks {
+    /** True when @p ptr is host memory; false when it is not or cannot be
+     *  told. */
+    bool (*is_host_memory)(void* ptr);
+    /** Export @p ptr as a dma-buf. 0 on success, else a nonzero HSA status. */
+    int (*export_fd)(const void* ptr, size_t size, int* fd, uint64_t* offset);
+    /** Release an fd that export_fd() returned. */
+    void (*close_fd)(int fd);
+  };
+  DmabufHooks hooks_{};
+
+  friend struct IBVWrapperTestAccess;
+
   int init_function_table();
   void init_dmabuf_support_flag();
+  void resolve_dmabuf_verdict(struct ibv_mr* mr, int err, struct ibv_pd* pd);
 
-  int dmabuf_is_supported_{-1};
+  /* Tri-state verdict latch (dmabuf-verdict.hpp): UNDECIDED=-1,
+   * UNSUPPORTED=0, SUPPORTED=1. Single-latch via CAS; the only rewrite is
+   * the measured-refusal demotion SUPPORTED->UNSUPPORTED (terminal). */
+  DmabufVerdictLatch dmabuf_verdict_;
   bool dmabuf_enabled_{true};
 
   std::map<uintptr_t, int> dmabuf_fd_map_;
