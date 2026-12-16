@@ -267,14 +267,22 @@ __host__ __device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
  *
  * @param in  First DWORD of the packet.
  * @param pkt Receives the full 19-DWORD layout.
- * @return Number of DWORDs the packet occupies in the stream.
+ * @param available Number of readable DWORDs remaining in the stream.
+ * @return Packet length in DWORDs, or zero for an incomplete packet.
  */
 __host__ __device__ __forceinline__ uint32_t ExpandCopyWaitSignalMI4(
-  const uint32_t* in, SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt) {
+  const uint32_t* in, SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt,
+  size_t available = 19) {
+  if (available == 0)
+    return 0;
   pkt = {};
   uint32_t* dw = reinterpret_cast<uint32_t*>(&pkt);
   uint32_t n = 0;
   dw[0] = in[n++];
+  const uint32_t length = 7 + (pkt.HEADER_UNION.wait ? 7 : 0) +
+                          (pkt.HEADER_UNION.signal ? 5 : 0);
+  if (available < length)
+    return 0;
   if (pkt.HEADER_UNION.wait) {
     for (uint32_t i = 1; i <= 7; ++i)
       dw[i] = in[n++];
@@ -704,19 +712,16 @@ __device__ __forceinline__ void put_signal_counter_impl(
    */
   if constexpr (PUT_EN && (SIGNAL_EN || COUNTER_EN)) {
     constexpr bool both = SIGNAL_EN && COUNTER_EN;
-    // Header, copy and signal: 12 DWORDs, no wait block.
-    constexpr size_t fused_bytes = (1 + 6 + 5) * sizeof(uint32_t);
-    constexpr size_t space_required = fused_bytes +
-                                      ((both) ? sizeof(SDMA_PKT_ATOMIC) : 0);
-    uint64_t offset = 0;
-    auto base = handle.ReserveQueueSpace(space_required, offset);
-    uint64_t pendingWptr = base;
-
     uint64_t* fused_addr = SIGNAL_EN ? signal : counter;
     auto ws_pkt = CreateCopyWaitSignalPacketMI4(src, dst, size, fused_addr, 1,
                                                 false, nullptr, 0, 0);
     uint32_t fused_dwords[19];
     const uint32_t num_fused = CompactCopyWaitSignalMI4(ws_pkt, fused_dwords);
+    const size_t space_required = num_fused * sizeof(uint32_t) +
+                                  (both ? sizeof(SDMA_PKT_ATOMIC) : 0);
+    uint64_t offset = 0;
+    const auto base = handle.ReserveQueueSpace(space_required, offset, state);
+    uint64_t pendingWptr = base;
     handle.placeDwords(fused_dwords, num_fused, pendingWptr, offset);
     offset = 0;
 

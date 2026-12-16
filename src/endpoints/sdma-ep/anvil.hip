@@ -452,7 +452,13 @@ void SdmaQueue::dump(std::ofstream& logFile) {
         // Variable length: 7, 12, 14 or 19 DWORDs, from the header's wait and
         // signal bits. A plain copy is the 7-DWORD form of this packet.
         SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 pkt;
-        const uint32_t dw = xio::sdma_ep::ExpandCopyWaitSignalMI4(dwPtr, pkt);
+        const auto remaining = dw_enqueued - it;
+        const auto dw = xio::sdma_ep::ExpandCopyWaitSignalMI4(dwPtr, pkt,
+                                                              remaining);
+        if (dw == 0) {
+          logFile << "truncated MI4 copy" << std::endl;
+          break;
+        }
         logFile << pkt;
         it += dw;
         dwPtr += dw;

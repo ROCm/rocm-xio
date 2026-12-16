@@ -84,7 +84,9 @@ int test_round_trip_lengths() {
     uint32_t stream[19];
     ASSERT_EQ(CompactCopyWaitSignalMI4(pkt, stream), c.dwords);
     SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 back;
-    ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, back), c.dwords);
+    for (uint32_t available = 0; available < c.dwords; ++available)
+      ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, back, available), 0u);
+    ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, back, c.dwords), c.dwords);
     ASSERT_TRUE(samePacket(pkt, back));
   }
   return 0;
