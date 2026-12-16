@@ -16,7 +16,7 @@
 
 # The upstream libvfio-user image (vfu.9d0916c is nutanix/libvfio-user at that
 # commit). It is on Docker Hub, so this builds without any local image.
-ARG BASE=docker.io/sbates130272/batesste-ci-images-ubuntu-libvfio-user:vfu.9d0916c
+ARG BASE=ghcr.io/sbates130272/batesste-ci-images-ubuntu-libvfio-user:vfu.9d0916c
 
 FROM ${BASE} AS build
 COPY tools/vfu-doorbell /src/tools/vfu-doorbell

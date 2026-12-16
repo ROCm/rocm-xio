@@ -77,11 +77,13 @@ REPO = HERE.parent.parent
 # image of.
 GUEST_REF = ("docker.io/sbates130272/qemu-tool-rocm-golden"
              ":20261202.gfa32148")
+# The CI images come from GHCR, where a mirror of Docker Hub's has the same
+# digests; the guest is not mirrored yet.
 IMAGES = {
-    "rocjitsu": "docker.io/sbates130272/"
+    "rocjitsu": "ghcr.io/sbates130272/"
                 "batesste-ci-images-ubuntu-rocm-rocjitsu"
                 ":20261209.gf1eefd7-rocjitsu.c1beef0",
-    "qemu": "docker.io/sbates130272/"
+    "qemu": "ghcr.io/sbates130272/"
             "batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio"
             ":20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c",
 }
