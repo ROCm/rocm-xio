@@ -41,9 +41,19 @@ bool is_host_memory(void* ptr) {
   return attr.type == hipMemoryTypeHost;
 }
 
+int export_dmabuf_fd(const void* ptr, size_t size, int* fd, uint64_t* offset) {
+  return static_cast<int>(xio::exportDmabuf(ptr, size, fd, offset));
+}
+
+void close_dmabuf_fd(int fd) {
+  (void)xio::closeDmabuf(fd);
+}
+
 } // anonymous namespace
 
 IBVWrapper::IBVWrapper() {
+  hooks_ = {&is_host_memory, &export_dmabuf_fd, &close_dmabuf_fd};
+
 #ifdef RDMA_CORE_LIB_DIR
   ibv_handle_ = dlopen(RDMA_CORE_LIB_DIR "/libibverbs.so", RTLD_NOW);
 #endif
@@ -277,13 +287,13 @@ struct ibv_mr* IBVWrapper::reg_mr(struct ibv_pd* pd, void* addr, size_t length,
    * buffers go straight to the plain path below, exactly as a failed
    * export would have left them. An inconclusive pointer query keeps the
    * attempt, so device-memory behavior is unchanged. */
-  if (is_dmabuf_supported() && !is_host_memory(addr)) {
+  if (is_dmabuf_supported() && !hooks_.is_host_memory(addr)) {
     struct ibv_mr* mr = nullptr;
     uint64_t offset = 0;
     int fd = 0;
 
-    hsa_status_t status = xio::exportDmabuf(addr, length, &fd, &offset);
-    if (status == HSA_STATUS_SUCCESS) {
+    int status = hooks_.export_fd(addr, length, &fd, &offset);
+    if (status == 0) {
       mr = funcs_.reg_dmabuf_mr(pd, offset, length, (uint64_t)addr, fd, access);
       int reg_err = (mr == nullptr) ? errno : 0;
       if (mr != nullptr) {
@@ -291,7 +301,7 @@ struct ibv_mr* IBVWrapper::reg_mr(struct ibv_pd* pd, void* addr, size_t length,
       } else {
         /* The exported fd is ours until an MR exists: release it (the same
          * closer dereg_mr uses for these HSA-provenance fds). */
-        xio::closeDmabuf(fd);
+        hooks_.close_fd(fd);
       }
       resolve_dmabuf_verdict(mr, reg_err, pd);
       if (mr != nullptr)
@@ -346,7 +356,7 @@ int IBVWrapper::dereg_mr(struct ibv_mr* mr) {
    * mandatory, not just correct). A map miss is a cheap no-op. */
   auto it = dmabuf_fd_map_.find((uintptr_t)mr);
   if (it != dmabuf_fd_map_.end()) {
-    xio::closeDmabuf(it->second);
+    hooks_.close_fd(it->second);
     dmabuf_fd_map_.erase(it);
   }
   return funcs_.dereg_mr(mr);

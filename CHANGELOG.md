@@ -36,7 +36,7 @@
   unregistered. When the scan cannot confirm support, the first registration
   attempts it and keeps the result. `reg_mr()` falls back to plain
   registration when the attempt fails, skips the attempt for host memory, and
-  `QueuePair` reports a failed registration instead of dereferencing a null
+  `QueuePair` reports a failed registration instead of crashing on a null
   region. BNXT keeps its non-dma-buf CQ path until support is confirmed.
 
 ### Removed

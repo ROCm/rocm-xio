@@ -68,6 +68,15 @@ xio_add_test(
   TIMEOUT 30
 )
 
+# How IBVWrapper::reg_mr() uses dma-buf, with the verbs functions and the GPU
+# runtime replaced by fakes (CPU-only)
+xio_add_test(
+  NAME test-ibv-wrapper-dmabuf
+  SOURCE test-ibv-wrapper-dmabuf.hip
+  LABELS unit rdma
+  TIMEOUT 30
+)
+
 # Hardware setup fixture (runs once before all
 # hardware tests via FIXTURES_REQUIRED)
 if(GDA_BNXT OR GDA_IONIC OR GDA_ERNIC)

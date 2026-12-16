@@ -109,6 +109,10 @@ These run in CI without hardware:
 - ``test-dmabuf-verdict`` -- dma-buf capability discovery: the kernel config
   scan, errno classification, and the verdict latch that a first registration
   attempt decides
+- ``test-ibv-wrapper-dmabuf`` -- ``IBVWrapper::reg_mr()`` with the verbs
+  functions and the GPU runtime faked: the dma-buf attempt, the fall-back to
+  plain registration, the file descriptor of a failed attempt, and the
+  verdict each outcome leaves
 - ``test-rdma-topology`` -- PCIe address parsing:
   ``ExtractBusNumber``, ``GetBusIdDistance``, ``GetLcaDepth``
 - ``test-extract-endpoint`` -- CLI argument parser:

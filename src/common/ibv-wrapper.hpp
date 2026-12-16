@@ -287,8 +287,23 @@ private:
     int (*destroy_qp)(struct ibv_qp* qp);
   };
 
-  struct ibv_funcs_t funcs_ {};
+  struct ibv_funcs_t funcs_{};
   void* ibv_handle_{nullptr};
+
+  /** What reg_mr() needs from the GPU runtime. Set up by the constructor;
+   *  a unit test replaces them so that it needs no GPU. */
+  struct DmabufHooks {
+    /** True when @p ptr is host memory; false when it is not or cannot be
+     *  told. */
+    bool (*is_host_memory)(void* ptr);
+    /** Export @p ptr as a dma-buf. 0 on success, else a nonzero HSA status. */
+    int (*export_fd)(const void* ptr, size_t size, int* fd, uint64_t* offset);
+    /** Release an fd that export_fd() returned. */
+    void (*close_fd)(int fd);
+  };
+  DmabufHooks hooks_{};
+
+  friend struct IBVWrapperTestAccess;
 
   int init_function_table();
   void init_dmabuf_support_flag();
