@@ -9,7 +9,7 @@
  * @brief TCP-based RDMA QP information exchange for 2-node tests.
  *
  * Provides a lightweight TCP out-of-band channel for exchanging
- * RDMA queue-pair metadata (QPN, rkey, GID, buffer addresses)
+ * RDMA queue-pair metadata (QPN, rkey, PSN, GID, buffer addresses)
  * between two nodes before GPU-initiated RDMA operations begin.
  *
  * Typical usage:
@@ -52,6 +52,7 @@ struct ExchangeMsg {
   uint16_t pad;         /**< Padding for natural alignment.      */
   uint64_t remote_addr; /**< Virtual address of the remote MR.   */
   uint8_t gid[16];      /**< GRH global identifier (RoCEv2).     */
+  uint32_t psn;         /**< Initial send PSN (sender).          */
 } __attribute__((packed));
 
 /**
