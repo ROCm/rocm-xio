@@ -5,8 +5,8 @@
  * Pure, hardware-free helpers for dma-buf MR capability discovery, used by
  * IBVWrapper (ibv-wrapper.cpp) and unit-testable without GPU/NIC/libibverbs.
  *
- * The kernel-config scan below is the LEGACY first-signal gate - kept
- * deliberately as the fast path, never removed. Kernels >= 7.1 removed
+ * The kernel-config scan below is the first signal and a fast path: where it
+ * can confirm support, no probe is needed. Kernels >= 7.1 removed
  * CONFIG_DMABUF_MOVE_NOTIFY because move-notify support became always-built
  * (linux commit 609fc8766d68), so an inconclusive scan is NOT evidence of
  * missing support - the verdict stays UNDECIDED and the first real

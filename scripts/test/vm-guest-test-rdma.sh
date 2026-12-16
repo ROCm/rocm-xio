@@ -64,7 +64,7 @@ banner "Building rdma-ep unit tests"
 cmake --build "${BUILD_DIR}" \
     --target test-rdma-config test-rdma-vendors test-rdma-endian \
             test-rdma-common test-rdma-backend-config test-bnxt-sizing \
-            test-rdma-2node \
+            test-dmabuf-verdict test-rdma-2node \
     --parallel "$(( $(nproc) > 2 ? 2 : $(nproc) ))"
 
 load_kernel_module

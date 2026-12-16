@@ -5,14 +5,13 @@
  * Unit tests for the dma-buf verdict helpers (src/common/dmabuf-verdict.hpp).
  * CPU-only: no GPU, NIC, or libibverbs required.
  *
- * Fail-before/pass-after (STYLEGUIDE: bugfixes MUST include a test that
- * fails before the fix and passes after): the legacy gate hard-disabled
- * dma-buf (verdict 0) whenever the config scan could not confirm BOTH
- * options. Kernels >= 7.1 removed CONFIG_DMABUF_MOVE_NOTIFY entirely (the
- * feature is always built in - linux commit 609fc8766d68), so under the
- * legacy gate those kernels could never enable dma-buf. The frozen
- * legacy_scan_verdict() below (base SHA 3869a9f) encodes the before/after
- * delta on the same fixtures.
+ * The gate this replaces disabled dma-buf whenever the kernel config scan
+ * could not confirm BOTH options. Kernels from 7.1 removed
+ * CONFIG_DMABUF_MOVE_NOTIFY (the feature is always built in, linux commit
+ * 609fc8766d68), so under that gate they could never enable dma-buf.
+ * legacy_scan_verdict() below keeps the old scan, so each fixture checks the
+ * old and the new outcome side by side (STYLEGUIDE.md: a fix comes with a
+ * test that fails without it).
  */
 
 #include <cassert>
@@ -52,9 +51,9 @@ void remove_fixture(const char* name) {
   std::remove(fixture_path(name).c_str());
 }
 
-/* Frozen legacy behavior (base 3869a9f): 1 iff BOTH options are found =y
- * in a readable config file, else 0 (hard disable). Verbatim outcome
- * mapping of the pre-fix scan - the fail-before reference. */
+/* The scan as it was before this change: 1 iff BOTH options are found =y in
+ * a readable config file, else 0, a hard disable. It is the reference the
+ * new outcomes are compared with. */
 int legacy_scan_verdict(const char* path) {
   const char kernel_opt1[] = "CONFIG_DMABUF_MOVE_NOTIFY=y";
   const char kernel_opt2[] = "CONFIG_PCI_P2PDMA=y";

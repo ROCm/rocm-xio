@@ -105,6 +105,9 @@ These run in CI without hardware:
 - ``test-bnxt-sizing`` -- BNXT DV queue sizing math:
   ``roundup_pow2``, ``align_up``, ``calc_wqe_sz``, ``compute_sq``,
   ``compute_rq``, ``cqe_size``
+- ``test-dmabuf-verdict`` -- dma-buf capability discovery: the kernel config
+  scan, errno classification, and the verdict latch that a first registration
+  attempt decides
 - ``test-rdma-topology`` -- PCIe address parsing:
   ``ExtractBusNumber``, ``GetBusIdDistance``, ``GetLcaDepth``
 - ``test-extract-endpoint`` -- CLI argument parser:
