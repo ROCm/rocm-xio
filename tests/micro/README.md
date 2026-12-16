@@ -34,15 +34,15 @@ for both tiers, five containers and five micro VMs, eight at a time. A VM took
 # Once: a guest image to take the kernel and GPU modules from. Needs
 # oras and zstd on the host, a privileged container, and room for the
 # guest's disk.
-tests/micro/import-guest-image.sh -t xio-micro-guest:20261202
+tests/micro/import-guest-image.sh -t xio-micro-guest:local
 
 # Everything, as CTest tests: build, both tiers a set at a time, report.
 cmake -S tests/micro -B build-micro/ctest \
-  -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:20261202 -DXIO_MICRO_COVERAGE=ON
+  -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:local -DXIO_MICRO_COVERAGE=ON
 ctest --test-dir build-micro/ctest -L micro -j 8 --output-on-failure
 
 # The same without CTest, as one run, from base and build to the report.
-tests/micro/xio-micro all --guest-image xio-micro-guest:20261202 --coverage
+tests/micro/xio-micro all --guest-image xio-micro-guest:local --coverage
 ```
 
 ### The CTest tests
@@ -92,7 +92,7 @@ asked to. Results land in `build-micro/results/` (`--work` moves `build-micro`):
 While working on a test, the steps are separate:
 
 ```bash
-X="tests/micro/xio-micro --guest-image xio-micro-guest:20261202"
+X="tests/micro/xio-micro --guest-image xio-micro-guest:local"
 $X build                       # recompile the tests and the shim
 $X doorbell                    # rebuild the vfu-doorbell image, if it changed
 $X image                       # repack the tests segment
