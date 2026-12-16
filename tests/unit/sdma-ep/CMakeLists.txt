@@ -20,3 +20,10 @@ xio_add_test(
   TIMEOUT 30
   INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/sdma-ep
 )
+
+xio_add_test(
+  NAME test-sdma-queue-type
+  SOURCE test-sdma-queue-type.cpp
+  LABELS unit sdma
+  TIMEOUT 30
+)
