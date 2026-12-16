@@ -60,7 +60,7 @@ cannot walk from the descriptor back to the ELF header through guest memory.
 ```bash
 tests/micro/rocjitsu/build-image.sh \
   -s ~/Projects/rocm-systems \
-  -c xio-micro-guest:20261202
+  -c xio-micro-guest:local
 ```
 
 `-s` is a rocm-systems checkout that has `c1beef0`; the source is exported from
