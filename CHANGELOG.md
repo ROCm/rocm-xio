@@ -25,6 +25,11 @@
 
 - `tools/vfu-doorbell`: the ringer's register map is version 2, and `vfu-ring`
   refuses a ringee or ringer whose map version is not the one it was built for.
+- `xio::XioComEnqueue` writes a queue entry with plain stores on the GPU, not
+  volatile ones, which waited for each store in turn. An entry becomes visible
+  to a peer at the system-scope fence that follows: the one in `XioComDoorbell`
+  and `ringDoorbell`, a release-ordered system-scope atomic store, or `Fence =
+  true`. Code that enqueued with no fence and no doorbell must add one.
 
 ### Removed
 

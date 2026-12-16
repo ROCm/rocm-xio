@@ -765,10 +765,24 @@ __host__ int registerMemoryForGpu(void* host_ptr, size_t size, const char* name,
  *        using wide (8-byte) stores.
  *
  * Copies @p Size bytes from a locally-built queue entry
- * at @p src to a volatile destination slot at @p dst
- * using `uint64_t`-width stores.  The compiler fully
- * unrolls the copy into exactly `Size / 8` store
- * instructions, eliminating loop overhead.
+ * at @p src to the destination slot at @p dst.
+ *
+ * On the GPU the stores are plain, not volatile.  A
+ * volatile store is a system-coherent store followed by
+ * a wait for it, so a 64-byte entry cost eight stalls,
+ * about 1.9 us on an MI355X against 53 ns for the copy.
+ * A plain store is not visible outside the GPU by
+ * itself: what makes it visible to a peer device or to
+ * the host is a system-scope fence after it, which
+ * writes the cache back.  So every enqueue must be
+ * followed, before the peer is told to look, by one of
+ *   - XioComDoorbell() or ringDoorbell(), which fence
+ *     before their store;
+ *   - an `__ATOMIC_RELEASE` or `__ATOMIC_SEQ_CST`
+ *     `__hip_atomic_store` at system scope, which does
+ *     the same;
+ *   - `__threadfence_system()`, or @p Fence = true.
+ * One fence covers every entry written before it.
  *
  * Use this for all SQE, WQE, and command writes to
  * submission queues, send queues, or command rings
@@ -795,9 +809,12 @@ __host__ int registerMemoryForGpu(void* host_ptr, size_t size, const char* name,
  *       this (NVMe SQE slots are 64 B, RDMA WQE slots
  *       are >= 16 B, PCI MMIO bridge slots are at a
  *       16 B-aligned base).
- * @note On host builds the fence is a no-op; volatile
- *       store semantics still provide correct MMIO
- *       ordering.
+ * @note On host builds the fence is a no-op and the
+ *       stores are volatile 8-byte stores, in order,
+ *       which is what MMIO needs.
+ * @note A consumer with no doorbell, such as a peer
+ *       that polls the slot, sees nothing until a fence:
+ *       use @p Fence = true there.
  *
  * @par Example
  * @code
@@ -818,15 +835,21 @@ __host__ __device__ static inline void XioComEnqueue(const void* src,
   static_assert(Size % sizeof(uint64_t) == 0, "Size must be a multiple of 8");
   static_assert(Size > 0 && Size <= 256, "Size out of expected range");
   const uint64_t* s = reinterpret_cast<const uint64_t*>(src);
-  volatile uint64_t* d = reinterpret_cast<volatile uint64_t*>(dst);
   constexpr uint32_t N = Size / sizeof(uint64_t);
+#ifdef __HIP_DEVICE_COMPILE__
+  uint64_t* d = const_cast<uint64_t*>(
+    reinterpret_cast<volatile uint64_t*>(dst));
 #pragma unroll
   for (uint32_t i = 0; i < N; i++) {
     d[i] = s[i];
   }
-#ifdef __HIP_DEVICE_COMPILE__
   if constexpr (Fence)
     __threadfence_system();
+#else
+  volatile uint64_t* d = reinterpret_cast<volatile uint64_t*>(dst);
+  for (uint32_t i = 0; i < N; i++) {
+    d[i] = s[i];
+  }
 #endif
 }
 
@@ -985,6 +1008,9 @@ __host__ __device__ static inline void ringDoorbellFenced(
   volatile uint32_t* doorbell_addr, uint32_t value) {
 #ifdef __HIP_DEVICE_COMPILE__
 #if __gfx1200__ || __gfx1201__
+  /* The waits below do not write the cache back; entries enqueued with
+   * plain stores need that before the device is told to read them. */
+  __threadfence_system();
   asm volatile("s_wait_kmcnt 0x0 \n"
                "s_wait_loadcnt 0x0 \n"
                "s_wait_storecnt 0x0 \n"
@@ -997,6 +1023,7 @@ __host__ __device__ static inline void ringDoorbellFenced(
   __threadfence_system();
 #elif __gfx1010__ || __gfx1030__ || __gfx1031__ || __gfx1032__ ||              \
   __gfx1100__ || __gfx1101__ || __gfx1102__
+  __threadfence_system();
   asm volatile("s_waitcnt lgkmcnt(0) vmcnt(0) \n"
                "s_waitcnt_vscnt null, 0x0 \n"
                "global_store_dword %0, %1, off glc slc dlc \n"
