@@ -515,9 +515,9 @@ host that has no ROCm:
 
 .. code-block:: bash
 
-   tests/micro/import-guest-image.sh -t xio-micro-guest:20261202
+   tests/micro/import-guest-image.sh -t xio-micro-guest:local
    cmake -S tests/micro -B build-micro/ctest \
-     -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:20261202 \
+     -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:local \
      -DXIO_MICRO_COVERAGE=ON
    ctest --test-dir build-micro/ctest -L micro -j 8 --output-on-failure
 

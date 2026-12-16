@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-IMAGE="${IMAGE:-docker.io/sbates130272/batesste-ci-images-ubuntu-libvfio-user:vfu.9d0916c}"
+IMAGE="${IMAGE:-ghcr.io/sbates130272/batesste-ci-images-ubuntu-libvfio-user:vfu.9d0916c}"
 OUT_DIR="${OUT_DIR:-/tmp/vfu-doorbell/bin}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
