@@ -72,6 +72,7 @@ Label         Definition
 ``common``    Common library utilities
 ``scripts``   Shell-script syntax checks
 ``fixture``   CTest fixture (setup/teardown)
+``micro``     Emulated GPU in containers, no hardware
 ============  =========================================
 
 .. _HIP-capable GPU: https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html#supported-gpus
@@ -495,6 +496,43 @@ The GitHub Actions workflows run tests as follows:
 
 Hardware and sweep tests are not run in CI -- they require physical
 NIC and GPU hardware.
+
+Micro tests on an emulated GPU
+==============================
+
+``tests/micro`` holds 900 small GPU tests of the primitives the endpoints are
+built from: the queue and doorbell helpers of ``xio.h``, the data pattern, a GPU
+kernel driving NVMe queues, and two GPUs at once. They need no GPU, NIC or
+drive: the host needs Docker, Python 3 and ``/dev/kvm``.
+
+The same binaries, compiled for the emulated GPU, run in two tiers. The
+``local`` tier runs them under the GPU emulator with no virtual machine and with
+its race detector on. The ``vm`` tier boots a kernel and an initramfs directly
+in a small virtual machine that has two emulated GPUs, two doorbell test devices
+and an emulated NVMe controller.
+
+They are CTest tests with the label ``micro``, registered when
+``XIO_BUILD_MICRO_TESTS`` is on. They are compiled for the emulated GPU in a
+container, not by the build, so ``tests/micro`` also configures on its own, on a
+host that has no ROCm:
+
+.. code-block:: bash
+
+   tests/micro/import-guest-image.sh -t xio-micro-guest:20261202
+   cmake -S tests/micro -B build-micro/ctest \
+     -DXIO_MICRO_GUEST_IMAGE=xio-micro-guest:20261202 \
+     -DXIO_MICRO_COVERAGE=ON
+   ctest --test-dir build-micro/ctest -L micro -j 8 --output-on-failure
+
+The first command is needed once. ``micro-setup`` builds the tests, each
+``micro-local-*`` test runs one set of cases in the ``local`` tier, each
+``micro-vm-*`` test runs the cases of one binary in a virtual machine of its
+own, and ``micro-report`` writes the results of all of them and a coverage
+report to ``build-micro/results``. ``-L micro-local`` and ``-L micro-vm`` select
+a tier.
+
+``tests/micro/README.md`` describes the tiers, the sets, the test matrix, how to
+write a case, the coverage report and the known issues.
 
 VM-isolated testing
 ===================

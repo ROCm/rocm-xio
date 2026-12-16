@@ -1,0 +1,233 @@
+#!/bin/busybox sh
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# PID 1 of the rocm-xio micro guest. The whole guest is this script, a
+# static BusyBox, the kernel modules listed in /modules/load-order, the
+# firmware the emulated GPU needs, the ROCm runtime libraries and the test
+# binaries under /xmt/bin. There is no root disk, no network and no login:
+# the kernel boots, this runs every test, and the machine powers off.
+#
+# Output contract, read by tests/micro/xio-micro on the host:
+#   ttyS0  the console: the kernel's messages, what a test binary writes to
+#          stderr, and this script's diagnostics.
+#   ttyS1  the test channel. Every line a test binary prints, in TAP,
+#          between "XMT-BEGIN <binary>" and "XMT-END <binary> rc=<n>"
+#          markers, the other XMT- lines, and one "XMT-DONE pass=<n>
+#          fail=<n>" line before poweroff. Kept apart from the console so
+#          that no kernel message can land in the middle of a TAP line.
+#   ttyS2  a tar stream of /xmt/out (coverage profiles, dmesg), written
+#          raw.
+# A host that gives fewer ports gets the test channel on the console and
+# no tar.
+#
+# Kernel command line words this reads:
+#   amdgpu.<p>=<v>         passed to insmod amdgpu.ko as <p>=<v>
+#   xmt.run=<a,b,..>       binaries to run (default: every file in /xmt/bin)
+#   xmt.filter=<glob>      passed to each binary as --filter. A glob with a
+#                          space in it cannot be a word here: the file
+#                          /xmt/filter, when the initramfs has one, holds
+#                          the glob instead and wins.
+#   xmt.timeout=<s>        per-binary wall-clock limit (default 120)
+#   xmt.case-timeout=<s>   per-case limit (exported as XMT_CASE_TIMEOUT)
+#   xmt.require=<a,b>      needs that must be met; a case that lacks one
+#                          fails instead of skipping (exported as
+#                          XMT_REQUIRE)
+#   xmt.gpus=<n>           GPUs to wait for before the tests start
+#                          (default 1)
+#   xmt.gpu=0              do not load amdgpu; GPU cases then report SKIP
+#   xmt.shell=1            drop to a shell on the console instead of
+#                          powering off
+
+/bin/busybox --install -s /bin
+export PATH=/bin:/xmt/bin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+mkdir -p /dev/shm /tmp /run /xmt/out
+mount -t tmpfs -o mode=1777,nodev,nosuid tmpfs /dev/shm
+mount -t tmpfs tmpfs /tmp
+
+run_list=""
+filter=""
+timeout_s=120
+want_gpu=1
+want_gpus=1
+want_shell=0
+amdgpu_args=""
+# No globbing while the command line is split into words: a word such as
+# xmt.filter=queue/* must not turn into the names of files.
+set -f
+for word in $(cat /proc/cmdline); do
+  case "$word" in
+    amdgpu.*) amdgpu_args="$amdgpu_args ${word#amdgpu.}" ;;
+    xmt.run=*) run_list=$(echo "${word#xmt.run=}" | tr ',' ' ') ;;
+    xmt.filter=*) filter=${word#xmt.filter=} ;;
+    xmt.timeout=*) timeout_s=${word#xmt.timeout=} ;;
+    xmt.require=*) export XMT_REQUIRE=${word#xmt.require=} ;;
+    xmt.case-timeout=*) export XMT_CASE_TIMEOUT=${word#xmt.case-timeout=} ;;
+    xmt.gpus=*) want_gpus=${word#xmt.gpus=} ;;
+    xmt.gpu=0) want_gpu=0 ;;
+    xmt.shell=1) want_shell=1 ;;
+  esac
+done
+set +f
+[ ! -f /xmt/filter ] || read -r filter < /xmt/filter
+
+# Whether the host attached a serial port: the driver makes a device node
+# for every port it could have, and gives the absent ones type 0.
+port_there() {
+  [ -c "/dev/$1" ] && [ "$(cat "/sys/class/tty/$1/type" 2>/dev/null)" != 0 ]
+}
+
+# From here stdout is the test channel and stderr stays the console.
+if port_there ttyS1; then
+  stty -F /dev/ttyS1 raw -echo 2>/dev/null
+  exec > /dev/ttyS1
+fi
+
+# The bytes the serial driver has handed to port ttyS<n> since boot. The
+# driver's file has had both of these names.
+serial_sent() {
+  cat /proc/tty/driver/serial_8250 /proc/tty/driver/serial 2>/dev/null |
+    sed -n "s/^$1: .* tx:\([0-9]*\).*/\1/p" | head -n 1
+}
+
+finish() {
+  dmesg > /xmt/out/dmesg.log 2>/dev/null
+  if port_there ttyS2; then
+    stty -F /dev/ttyS2 raw -echo 2>/dev/null
+    tar -C /xmt/out -cf /tmp/out.tar . 2>/dev/null
+    # The port stays open until the driver has sent every byte, two
+    # seconds at the most: a close does not reliably wait for what is in
+    # the transmit buffer, and discards it.
+    exec 4> /dev/ttyS2
+    want=$(($(serial_sent 2) + $(wc -c < /tmp/out.tar)))
+    cat /tmp/out.tar >&4
+    tries=0
+    while [ "$(serial_sent 2)" -lt "$want" ] 2>/dev/null &&
+      [ "$tries" -lt 200 ]; do
+      tries=$((tries + 1))
+      usleep 10000
+    done
+    exec 4>&-
+  fi
+  if [ "$want_shell" = 1 ]; then
+    echo "XMT: xmt.shell=1, starting a shell; poweroff -f to leave" >&2
+    setsid cttyhack sh
+  fi
+  sync
+  poweroff -f
+}
+
+t_boot=$(cut -d' ' -f1 /proc/uptime)
+echo "XMT-BOOT kernel=$(uname -r) uptime=${t_boot}s"
+
+while read -r module; do
+  case "$module" in
+    "" | \#*) continue ;;
+    amdgpu.ko)
+      [ "$want_gpu" = 1 ] || continue
+      # shellcheck disable=SC2086
+      insmod "/modules/$module" $amdgpu_args ||
+        echo "XMT-WARN insmod $module failed"
+      ;;
+    *) insmod "/modules/$module" || echo "XMT-WARN insmod $module failed" ;;
+  esac
+done < /modules/load-order
+
+# The GPUs KFD has made nodes for: node 0 is the CPU, with gpu_id 0.
+kfd_gpus() {
+  count=0
+  for node in /sys/class/kfd/kfd/topology/nodes/*; do
+    [ "$(cat "$node/gpu_id" 2>/dev/null || echo 0)" = 0 ] ||
+      count=$((count + 1))
+  done
+  echo "$count"
+}
+
+if [ "$want_gpu" = 1 ]; then
+  # With driver_async_probe=amdgpu on the command line insmod returns
+  # before the devices are probed, so wait for KFD to show them: 20 s at
+  # the most.
+  tries=0
+  while [ "$(kfd_gpus)" -lt "$want_gpus" ] && [ "$tries" -lt 400 ]; do
+    tries=$((tries + 1))
+    usleep 50000
+  done
+  t_gpu=$(cut -d' ' -f1 /proc/uptime)
+  bound=$(ls -d /sys/bus/pci/drivers/amdgpu/0000:* 2>/dev/null | wc -l)
+  echo "XMT-GPUS want=$want_gpus bound=$bound kfd=$(kfd_gpus)"
+  if [ -e /dev/kfd ] && [ "$(kfd_gpus)" -ge "$want_gpus" ]; then
+    echo "XMT-GPU ready uptime=${t_gpu}s"
+  else
+    echo "XMT-GPU missing uptime=${t_gpu}s"
+    dmesg | tail -n 60 >&2
+  fi
+fi
+
+[ -n "$run_list" ] || run_list=$(ls /xmt/bin 2>/dev/null)
+export XMT_TIER=vm
+[ -f /xmt/env ] && . /xmt/env
+[ ! -f /xmt/exclude ] || export XMT_EXCLUDE_FILE=/xmt/exclude
+
+# A ringer write is a DMA, and QEMU refuses a device's DMA to another
+# device's registers until Bus Master Enable is set. No driver binds the
+# ringer, so set it here, with memory decode: bits 2 and 1 of the PCI
+# command register.
+for dev in /sys/bus/pci/devices/*; do
+  [ "$(cat "$dev/vendor")" = 0x1de0 ] || continue
+  cmd=$(od -An -tu2 -j4 -N2 "$dev/config" | tr -d ' ')
+  cmd=$((cmd | 6))
+  printf "$(printf '\\%03o\\%03o' $((cmd & 255)) $((cmd >> 8)))" |
+    dd of="$dev/config" bs=1 seek=4 conv=notrunc 2>/dev/null
+done
+
+# The NVMe tests give a controller the physical address of memory they
+# have locked, so locked pages must stay where they are; and a queue of
+# more than a page needs pages that are contiguous, which huge pages are.
+echo 0 > /proc/sys/vm/compact_unevictable_allowed
+echo 8 > /proc/sys/vm/nr_hugepages
+
+pass=0
+fail=0
+for name in $run_list; do
+  bin=/xmt/bin/$name
+  if [ ! -x "$bin" ]; then
+    echo "XMT-BEGIN $name"
+    echo "Bail out! $name is not in the image"
+    echo "XMT-END $name rc=127"
+    fail=$((fail + 1))
+    continue
+  fi
+  echo "XMT-BEGIN $name"
+  export LLVM_PROFILE_FILE="/xmt/out/$name-%p.profraw"
+  set -- --state "/tmp/$name.state"
+  [ -z "$filter" ] || set -- "$@" --filter "$filter"
+  timeout -s KILL "$timeout_s" "$bin" "$@"
+  rc=$?
+  # 124 and 125 are a case that hung or crashed: the binary reported it
+  # and left. Carry on after that case, a bounded number of times, and
+  # only while each try gets further than the one before: a binary that
+  # dies outside any case would otherwise die the same way sixty times.
+  tries=0
+  last=""
+  while { [ "$rc" = 124 ] || [ "$rc" = 125 ]; } && [ "$tries" -lt 60 ]; do
+    at=""
+    read -r at _ < "/tmp/$name.state"
+    if [ -z "$at" ] || [ "$at" = "$last" ]; then
+      break
+    fi
+    last=$at
+    tries=$((tries + 1))
+    timeout -s KILL "$timeout_s" "$bin" "$@" --resume
+    rc=$?
+    [ "$rc" != 0 ] || rc=1
+  done
+  echo "XMT-END $name rc=$rc"
+  if [ "$rc" = 0 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
+done
+
+echo "XMT-DONE pass=$pass fail=$fail uptime=$(cut -d' ' -f1 /proc/uptime)s"
+finish

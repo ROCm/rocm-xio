@@ -1,0 +1,712 @@
+Subject: [rocjitsu] Add a pc-coverage execution plugin
+
+Record which program counters each kernel executed, and how often, so that a
+harness holding the code object can turn the record into source-line coverage
+of device code through the object's DWARF line table.
+
+The plugin counts at the before-execute hook and the async issue notification,
+as instruction-mix and throughput do, into wavefront-local state, and merges at
+wave halt under the group's callback lock. It reports a program counter as its
+distance from the kernel descriptor, which is the same in the loaded image and
+in the ELF file, so it reads no ELF and no debug information itself. Records
+use the rocjitsu.pc_coverage.v1 schema: one per completed dispatch and a
+summary per loaded kernel at shutdown.
+
+Applies to ROCm/rocm-systems c1beef0.
+
+diff --git a/emulation/rocjitsu/docs/plugins.md b/emulation/rocjitsu/docs/plugins.md
+index 50ae124..602cb27 100644
+--- a/emulation/rocjitsu/docs/plugins.md
++++ b/emulation/rocjitsu/docs/plugins.md
+@@ -12,6 +12,7 @@ wavefront dispatches, memory instructions, register reads, barriers, etc.
+ | `KernelLoggingPlugin` | `logging/` | Logs kernel dispatches and detects MMA instruction usage. |
+ | `ThroughputPlugin` | `throughput/` | Reports per-dispatch and aggregate wave-instruction MIPS with an exclusive instruction-family breakdown. |
+ | `InstructionMixPlugin` | `instruction_mix/` | Records which ISA mnemonics a run executed and how often, per dispatch and in aggregate, for instruction-mix and instruction-coverage reporting. |
++| `PcCoveragePlugin` | `pc_coverage/` | Records which program counters each kernel executed and how often, as offsets a harness maps to source lines through the code object's line table. |
+ | `PerfsimPlugin` | `perfsim/` | Adapts gfx1250 execution observations to an external Perfsim backend implementing FFM observer APIs v8 through v13. Built only when explicitly enabled. See the [Perfsim adapter README](../lib/rocjitsu/src/rocjitsu/vm/plugins/perfsim/README.md). |
+ 
+ The race plugin requires ordinary wait checking on every compute unit, with XCNT replay
+@@ -230,10 +231,58 @@ cannot be loaded. With strict loading, `plugins` must be an object when present,
+ though omitting it is valid and creates an empty plugin group.
+ 
+ The default bundled plugins are `race` (`RaceDetectorPlugin`), `logging`
+-(`KernelLoggingPlugin`), `throughput` (`ThroughputPlugin`), and
+-`instruction-mix` (`InstructionMixPlugin`). `perfsim` (`PerfsimPlugin`) is
++(`KernelLoggingPlugin`), `throughput` (`ThroughputPlugin`),
++`instruction-mix` (`InstructionMixPlugin`), and `pc-coverage`
++(`PcCoveragePlugin`). `perfsim` (`PerfsimPlugin`) is
+ available only in builds configured with `ROCJITSU_ENABLE_PERFSIM_PLUGIN=ON`.
+ 
++### PC Coverage Plugin
++
++The pc-coverage plugin answers "which instructions of this kernel ran?", so
++that a harness holding the code object can report which source lines ran. It
++counts one execution of a program counter whenever a wavefront reaches the
++before-execute hook or the async issue notification: wave instructions, as the
++instruction-mix and throughput plugins count them. It subscribes to nothing
++else.
++
++It emits one JSON object per line using the `rocjitsu.pc_coverage.v1` schema:
++one `"record":"dispatch"` object per completed dispatch and one
++`"record":"summary"` object at shutdown, whose `kernels` array holds one entry
++per loaded kernel with the counts of all its dispatches added up. A kernel is
++identified by `kernel_object`, its entry and its symbol together: two code
++objects can define a kernel of one name, and one code object can be loaded
++where another was. A kernel whose symbol could not be read is reported as `?`.
++
++`pcs` is an array of `[offset, executions]` pairs in ascending order, where
++`offset` is the signed distance of the instruction from the kernel descriptor,
++`pc - kernel_object`. `entry_offset` is the same distance for the kernel's
++first instruction. A code object is loaded as one image, so these distances
++are those of the ELF file: add the value of the `<kernel_symbol>.kd` symbol to
++get the address the file's symbol table and DWARF line table use. The plugin
++reads neither. An offset that falls outside the code object is an instruction
++executed elsewhere on the kernel's behalf, such as a trap handler.
++
++Turning this into line coverage needs the code object, built with a line table
++(`-g` or `-gline-tables-only` for the device), and is the harness's work: the
++line-table rows inside the kernel's functions are the lines that could run, and
++a row is hit when an executed offset falls in its address range. Lines the
++compiler emitted no instruction for, and functions it never emitted, are in
++neither set.
++
++The summary's `complete`, `dispatches` and `incomplete_dispatches` mean what
++they mean for the instruction-mix plugin. A process that ends without shutting
++the simulator down writes no summary; the dispatch records are flushed as they
++are written and add up to the same counts for every dispatch that ended.
++
++```json
++{
++  "plugins": { "pc-coverage": {} },
++  "sinks": { "types": ["file"], "dir": "/tmp/rocjitsu-pc-coverage" }
++}
++```
++
++The report is written to `/tmp/rocjitsu-pc-coverage/pc-coverage.log`.
++
+ ### Enabling plugins from the rocjitsu CLI
+ 
+ When launching a workload through rocjitsu, plugins can be selected on the
+diff --git a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/CMakeLists.txt b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/CMakeLists.txt
+index fe15a06..79b47bd 100644
+--- a/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/CMakeLists.txt
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/CMakeLists.txt
+@@ -34,6 +34,11 @@ rj_add_object_library(
+     instruction_mix/plugin.cpp
+ )
+ 
++rj_add_object_library(
++    rocjitsu_plugin_pc_coverage
++    pc_coverage/plugin.cpp
++)
++
+ if(ROCJITSU_ENABLE_PERFSIM_PLUGIN)
+     rj_add_object_library(
+         rocjitsu_plugin_perfsim
+@@ -167,6 +172,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     rj_add_plugin_so(instruction-mix rocjitsu_plugin_instruction_mix
+         ${CMAKE_CURRENT_SOURCE_DIR}/instruction_mix/plugin_export.cpp
+     )
++    rj_add_plugin_so(pc-coverage rocjitsu_plugin_pc_coverage
++        ${CMAKE_CURRENT_SOURCE_DIR}/pc_coverage/plugin_export.cpp
++    )
+     if(ROCJITSU_ENABLE_PERFSIM_PLUGIN)
+         rj_add_plugin_so(perfsim rocjitsu_plugin_perfsim
+             ${CMAKE_CURRENT_SOURCE_DIR}/perfsim/plugin_export.cpp
+diff --git a/rj.p1/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin.cpp b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin.cpp
+new file mode 100644
+index 0000000..dfd1791
+--- /dev/null
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin.cpp
+@@ -0,0 +1,214 @@
++// Copyright (c) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: MIT
++
++#include "rocjitsu/vm/plugins/pc_coverage/plugin.h"
++
++#include "rocjitsu/isa/instruction.h"
++#include "rocjitsu/vm/amdgpu/wavefront.h"
++
++#include <algorithm>
++#include <format>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace rocjitsu::plugins::pc_coverage {
++namespace {
++
++std::string json_escape(std::string_view value) {
++  std::string escaped;
++  escaped.reserve(value.size());
++  constexpr char hex[] = "0123456789abcdef";
++  for (const unsigned char c : value) {
++    switch (c) {
++    case '\"':
++      escaped += "\\\"";
++      break;
++    case '\\':
++      escaped += "\\\\";
++      break;
++    case '\n':
++      escaped += "\\n";
++      break;
++    case '\r':
++      escaped += "\\r";
++      break;
++    case '\t':
++      escaped += "\\t";
++      break;
++    default:
++      if (c < 0x20) {
++        escaped += "\\u00";
++        escaped += hex[c >> 4];
++        escaped += hex[c & 0xf];
++      } else {
++        escaped += static_cast<char>(c);
++      }
++    }
++  }
++  return escaped;
++}
++
++uint64_t total_executions(const PcMap &counts) {
++  uint64_t executions = 0;
++  for (const auto &[pc, count] : counts) {
++    executions += count;
++  }
++  return executions;
++}
++
++/// `"kernel_name":...,"kernel_symbol":...,"kernel_object":N,"entry_offset":N`
++std::string identity_fields(const KernelDispatchInfo &info) {
++  return std::format(
++      "\"kernel_name\":\"{}\",\"kernel_symbol\":\"{}\",\"kernel_object\":{},\"entry_offset\":{}",
++      json_escape(info.kernelNameOrUnknown()), json_escape(info.kernelSymbolOrUnknown()),
++      info.kernel_object, static_cast<int64_t>(info.entry_pc - info.kernel_object));
++}
++
++/// `"wave_instructions":N,"unique_pcs":N,"pcs":[[offset,count],...]` with the
++/// offsets ascending, so two runs of one workload diff cleanly.
++std::string count_fields(const KernelDispatchInfo &info, const PcMap &counts) {
++  std::vector<std::pair<int64_t, uint64_t>> sorted;
++  sorted.reserve(counts.size());
++  for (const auto &[pc, count] : counts) {
++    sorted.emplace_back(static_cast<int64_t>(pc - info.kernel_object), count);
++  }
++  std::sort(sorted.begin(), sorted.end());
++
++  std::string output = std::format("\"wave_instructions\":{},\"unique_pcs\":{},\"pcs\":[",
++                                   total_executions(counts), sorted.size());
++  bool first = true;
++  for (const auto &[offset, count] : sorted) {
++    if (!first) {
++      output += ',';
++    }
++    first = false;
++    output += std::format("[{},{}]", offset, count);
++  }
++  output += ']';
++  return output;
++}
++
++} // namespace
++
++PcCoveragePlugin::PcCoveragePlugin(const char * /*config_json*/) : ExecutionPlugin("pc-coverage") {}
++
++PcCoveragePlugin::~PcCoveragePlugin() { onShutdown(); }
++
++void PcCoveragePlugin::merge(PcMap &destination, const PcMap &source) {
++  for (const auto &[pc, count] : source) {
++    destination[pc] += count;
++  }
++}
++
++void PcCoveragePlugin::onAmdgpuDispatchPacketProcessed(const KernelDispatchInfo &info) {
++  dispatches_[info.dispatch_id].info = info;
++}
++
++void PcCoveragePlugin::onAmdgpuWavefrontDispatched(amdgpu::Wavefront &wf) {
++  // Wavefront::reset() keeps plugin state, so a recycled slot still holds the
++  // previous wave's counts.
++  wf.set_plugin_state(slot_index(), std::make_unique<PcCoverageWavefrontState>());
++}
++
++void PcCoveragePlugin::onAmdgpuBeforeExecuteInstruction(uint64_t pc, const Instruction & /*inst*/,
++                                                        amdgpu::Wavefront &wf) {
++  auto *state = static_cast<PcCoverageWavefrontState *>(wf.plugin_state(slot_index()));
++  ++state->counts[pc];
++}
++
++void PcCoveragePlugin::onAmdgpuAsyncInstructionIssued(uint64_t pc, const Instruction & /*inst*/,
++                                                      amdgpu::Wavefront &wf) {
++  auto *state = static_cast<PcCoverageWavefrontState *>(wf.plugin_state(slot_index()));
++  ++state->counts[pc];
++}
++
++void PcCoveragePlugin::onAmdgpuWavefrontHalted(amdgpu::Wavefront &wf) {
++  auto *state = static_cast<PcCoverageWavefrontState *>(wf.plugin_state(slot_index()));
++  merge(dispatches_[wf.dispatch_id()].counts, state->counts);
++}
++
++void PcCoveragePlugin::onAmdgpuWavefrontCancelled(amdgpu::Wavefront &wf) {
++  if (wf.has_plugin_state(slot_index())) {
++    onAmdgpuWavefrontHalted(wf);
++  }
++}
++
++void PcCoveragePlugin::fold_into_kernel(const DispatchState &state, bool completed) {
++  KernelState &kernel =
++      kernels_[{state.info.kernel_object, state.info.entry_pc, state.info.kernelSymbolOrUnknown()}];
++  if (kernel.dispatches == 0 && kernel.incomplete_dispatches == 0) {
++    kernel.info = state.info;
++  }
++  merge(kernel.counts, state.counts);
++  ++(completed ? kernel.dispatches : kernel.incomplete_dispatches);
++}
++
++void PcCoveragePlugin::onAmdgpuDispatchExecutionEnd(uint32_t dispatch_id) {
++  auto iter = dispatches_.find(dispatch_id);
++  if (iter == dispatches_.end()) {
++    return;
++  }
++  DispatchState &state = iter->second;
++  state.info.dispatch_id = dispatch_id;
++  emit_dispatch(state);
++  fold_into_kernel(state, /*completed=*/true);
++  ++completed_dispatches_;
++  dispatches_.erase(iter);
++}
++
++void PcCoveragePlugin::onShutdown() {
++  if (summary_emitted_) {
++    return;
++  }
++  summary_emitted_ = true;
++
++  // A dispatch still in flight executed what it executed. Fold it in, without
++  // a dispatch record, and say so: waves that reached neither halt nor
++  // cancellation keep their counts where the plugin cannot reach them.
++  incomplete_dispatches_ = dispatches_.size();
++  for (const auto &[dispatch_id, state] : dispatches_) {
++    fold_into_kernel(state, /*completed=*/false);
++  }
++  dispatches_.clear();
++  emit_summary();
++}
++
++void PcCoveragePlugin::emit_dispatch(const DispatchState &state) {
++  const KernelDispatchInfo &info = state.info;
++  sink().write(std::format("{{\"schema\":\"rocjitsu.pc_coverage.v1\",\"record\":\"dispatch\""
++                           ",\"dispatch_id\":{},{},\"grid\":[{},{},{}],\"workgroup\":[{},{},{}]"
++                           ",\"workgroups\":{},\"waves_per_workgroup\":{},{}}}\n",
++                           info.dispatch_id, identity_fields(info), info.grid_size_x,
++                           info.grid_size_y, info.grid_size_z, info.workgroup_size_x,
++                           info.workgroup_size_y, info.workgroup_size_z, info.workgroup_count,
++                           info.wfs_per_workgroup, count_fields(info, state.counts)));
++}
++
++void PcCoveragePlugin::emit_summary() {
++  uint64_t executions = 0;
++  for (const auto &[key, kernel] : kernels_) {
++    executions += total_executions(kernel.counts);
++  }
++  std::string output = std::format("{{\"schema\":\"rocjitsu.pc_coverage.v1\",\"record\":\"summary\""
++                                   ",\"dispatches\":{},\"incomplete_dispatches\":{},\"complete\":{}"
++                                   ",\"wave_instructions\":{},\"kernels\":[",
++                                   completed_dispatches_, incomplete_dispatches_,
++                                   incomplete_dispatches_ == 0 ? "true" : "false", executions);
++  bool first = true;
++  for (const auto &[key, kernel] : kernels_) {
++    if (!first) {
++      output += ',';
++    }
++    first = false;
++    output += std::format("{{{},\"dispatches\":{},\"incomplete_dispatches\":{},{}}}",
++                          identity_fields(kernel.info), kernel.dispatches,
++                          kernel.incomplete_dispatches, count_fields(kernel.info, kernel.counts));
++  }
++  output += "]}\n";
++  sink().write(output);
++}
++
++} // namespace rocjitsu::plugins::pc_coverage
+diff --git a/rj.p1/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin.h b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin.h
+new file mode 100644
+index 0000000..1c83224
+--- /dev/null
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin.h
+@@ -0,0 +1,108 @@
++// Copyright (c) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: MIT
++
++#pragma once
++
++#include "rocjitsu/vm/plugins/execution_plugin.h"
++#include "rocjitsu/vm/plugins/kernel_dispatch_info.h"
++
++#include <cstdint>
++#include <map>
++#include <string>
++#include <tuple>
++#include <unordered_map>
++
++namespace rocjitsu::plugins::pc_coverage {
++
++/// Executions per program counter.
++using PcMap = std::unordered_map<uint64_t, uint64_t>;
++
++/// Per-wavefront accumulation. The instruction hooks, which may run
++/// concurrently across simulation partitions, write only the state of the
++/// wavefront they were called for.
++struct PcCoverageWavefrontState final : WavefrontState {
++  PcMap counts;
++};
++
++/// @brief Records which program counters each kernel executed, and how often.
++/// @details One execution is counted each time a wavefront reaches the
++/// before-execute hook or the async issue notification, as the instruction-mix
++/// and throughput plugins count: executed wave instructions, not active lanes.
++///
++/// A program counter is reported as its signed distance from the kernel
++/// descriptor (`pc - kernel_object`). A code object is loaded as one image, so
++/// that distance is the same as in the ELF file, and a reader who has the file
++/// adds the value of the `<kernel_symbol>.kd` symbol to get the address its
++/// symbol table and DWARF line table use. The plugin itself reads no ELF and no
++/// debug information.
++///
++/// Threading: the two instruction hooks touch wavefront-local state only and
++/// need no lock. Every other callback is one the group serializes, and those
++/// are the only ones that read or write the members below, so the plugin does
++/// not ask for serial hot hooks. One group observes one SoC: dispatch IDs are
++/// unique within a SoC and the in-flight map is keyed on them.
++class PcCoveragePlugin final : public ExecutionPlugin {
++public:
++  /// @param config_json Plugin configuration object as a JSON string. Unused.
++  explicit PcCoveragePlugin(const char *config_json = nullptr);
++  ~PcCoveragePlugin() override;
++
++  bool observes_sgpr_reads() const override { return false; }
++  bool observes_after_execute_instruction() const override { return false; }
++  bool observes_memory_instruction_routing() const override { return false; }
++  bool observes_vgpr_reads() const override { return false; }
++  bool observes_vgpr_writes() const override { return false; }
++  bool observes_scalar_register_writes() const override { return false; }
++
++  /// An offloaded instruction executed too, and declining would disable
++  /// offload for every plugin in the group.
++  bool supports_async_instructions() const override { return true; }
++  void onAmdgpuAsyncInstructionIssued(uint64_t pc, const Instruction &inst,
++                                      amdgpu::Wavefront &wf) override;
++
++  void onShutdown() override;
++  void onAmdgpuDispatchPacketProcessed(const KernelDispatchInfo &info) override;
++  void onAmdgpuDispatchExecutionEnd(uint32_t dispatch_id) override;
++  void onAmdgpuWavefrontDispatched(amdgpu::Wavefront &wf) override;
++  void onAmdgpuWavefrontHalted(amdgpu::Wavefront &wf) override;
++  void onAmdgpuWavefrontCancelled(amdgpu::Wavefront &wf) override;
++  void onAmdgpuBeforeExecuteInstruction(uint64_t pc, const Instruction &inst,
++                                        amdgpu::Wavefront &wf) override;
++
++private:
++  struct DispatchState {
++    KernelDispatchInfo info;
++    PcMap counts;
++  };
++
++  /// Everything one loaded kernel executed, over all of its dispatches.
++  struct KernelState {
++    KernelDispatchInfo info;
++    PcMap counts;
++    uint64_t dispatches = 0;
++    uint64_t incomplete_dispatches = 0;
++  };
++
++  /// A kernel is identified by where its descriptor is loaded, where it
++  /// starts, and its symbol. The symbol alone is not enough: two code objects
++  /// can each define a kernel of the same name. The addresses alone are not
++  /// either: a code object loaded after another was unloaded can take its
++  /// place.
++  using KernelKey = std::tuple<uint64_t, uint64_t, std::string>;
++
++  static void merge(PcMap &destination, const PcMap &source);
++  void fold_into_kernel(const DispatchState &state, bool completed);
++  void emit_dispatch(const DispatchState &state);
++  void emit_summary();
++
++  /// In-flight dispatches, erased as each one ends. One that never ends is
++  /// folded into the summary at shutdown and counted as incomplete.
++  std::unordered_map<uint32_t, DispatchState> dispatches_;
++  /// Ordered so the summary lists kernels identically from run to run.
++  std::map<KernelKey, KernelState> kernels_;
++  uint64_t completed_dispatches_ = 0;
++  uint64_t incomplete_dispatches_ = 0;
++  bool summary_emitted_ = false;
++};
++
++} // namespace rocjitsu::plugins::pc_coverage
+diff --git a/rj.p1/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin_export.cpp b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin_export.cpp
+new file mode 100644
+index 0000000..513492d
+--- /dev/null
++++ b/emulation/rocjitsu/lib/rocjitsu/src/rocjitsu/vm/plugins/pc_coverage/plugin_export.cpp
+@@ -0,0 +1,13 @@
++// Copyright (c) 2026 Advanced Micro Devices, Inc.
++// SPDX-License-Identifier: MIT
++
++/// @file plugin_export.cpp
++/// @brief Loader exports for librocjitsu_plugin_pc-coverage.so.
++///
++/// Kept separate from plugin.cpp so the plugin sources can also be linked
++/// into the unit-test binary without colliding on the shared loader exports.
++
++#include "rocjitsu/vm/plugins/pc_coverage/plugin.h"
++#include "rocjitsu/vm/plugins/plugin_exports.h"
++
++ROCJITSU_DEFINE_PLUGIN(rocjitsu::plugins::pc_coverage::PcCoveragePlugin, "pc-coverage", "{}")
+diff --git a/emulation/rocjitsu/tests/CMakeLists.txt b/emulation/rocjitsu/tests/CMakeLists.txt
+index 61cb39d..76ec872 100644
+--- a/emulation/rocjitsu/tests/CMakeLists.txt
++++ b/emulation/rocjitsu/tests/CMakeLists.txt
+@@ -135,6 +135,7 @@ set(RJ_OBJECT_LIBS
+     rocjitsu_plugin_race_detector
+     rocjitsu_plugin_throughput
+     rocjitsu_plugin_instruction_mix
++    rocjitsu_plugin_pc_coverage
+     rocjitsu_plugin_loader
+     rocjitsu_vm_risc_v
+     rocjitsu_config
+diff --git a/emulation/rocjitsu/tests/execution_plugin_test.cpp b/emulation/rocjitsu/tests/execution_plugin_test.cpp
+index a98e991..367b969 100644
+--- a/emulation/rocjitsu/tests/execution_plugin_test.cpp
++++ b/emulation/rocjitsu/tests/execution_plugin_test.cpp
+@@ -19,6 +19,7 @@
+ #include "rocjitsu/vm/plugins/execution_plugin.h"
+ #include "rocjitsu/vm/plugins/instruction_mix/plugin.h"
+ #include "rocjitsu/vm/plugins/logging/plugin.h"
++#include "rocjitsu/vm/plugins/pc_coverage/plugin.h"
+ #include "rocjitsu/vm/plugins/plugin_config_resolver.h"
+ #include "rocjitsu/vm/plugins/race_detector/plugin.h"
+ #include "rocjitsu/vm/plugins/throughput/plugin.h"
+@@ -1608,6 +1609,219 @@ TEST(InstructionMixPluginTest, OwnsMnemonicStorageWhenTheSourceIsNotStatic) {
+   EXPECT_EQ(dispatch.mnemonic_executions.begin()->second, 1u);
+ }
+ 
++struct ParsedPcCoverageKernel {
++  std::string kernel_symbol;
++  uint64_t kernel_object = 0;
++  int64_t entry_offset = 0;
++  uint64_t wave_instructions = 0;
++  uint64_t dispatches = 0;
++  uint64_t incomplete_dispatches = 0;
++  std::vector<std::pair<int64_t, uint64_t>> pcs;
++};
++
++struct ParsedPcCoverageRecord {
++  std::string record;
++  uint64_t dispatch_id = 0;
++  uint64_t dispatches = 0;
++  uint64_t incomplete_dispatches = 0;
++  bool complete = false;
++  std::vector<ParsedPcCoverageKernel> kernels;
++};
++
++ParsedPcCoverageKernel parse_pc_coverage_kernel(flexbuffers::Map object) {
++  ParsedPcCoverageKernel kernel;
++  kernel.kernel_symbol = object["kernel_symbol"].AsString().str();
++  kernel.kernel_object = object["kernel_object"].AsUInt64();
++  kernel.entry_offset = object["entry_offset"].AsInt64();
++  kernel.wave_instructions = object["wave_instructions"].AsUInt64();
++  const auto pcs = object["pcs"].AsVector();
++  EXPECT_EQ(object["unique_pcs"].AsUInt64(), pcs.size());
++  for (size_t i = 0; i < pcs.size(); ++i) {
++    const auto pair = pcs[i].AsVector();
++    kernel.pcs.emplace_back(pair[0].AsInt64(), pair[1].AsUInt64());
++  }
++  return kernel;
++}
++
++std::vector<ParsedPcCoverageRecord> parse_pc_coverage_jsonl(std::string_view jsonl) {
++  std::vector<ParsedPcCoverageRecord> records;
++  std::istringstream lines{std::string(jsonl)};
++  std::string line;
++  while (std::getline(lines, line)) {
++    if (line.empty()) {
++      continue;
++    }
++    flexbuffers::Builder builder;
++    if (!plugin_detail::flexbuffer_from_json(line, builder)) {
++      ADD_FAILURE() << "invalid JSONL record: " << line;
++      continue;
++    }
++    const auto object = flexbuffers::GetRoot(builder.GetBuffer()).AsMap();
++    EXPECT_EQ(object["schema"].AsString().str(), "rocjitsu.pc_coverage.v1");
++    ParsedPcCoverageRecord record;
++    record.record = object["record"].AsString().str();
++    if (record.record == "dispatch") {
++      record.dispatch_id = object["dispatch_id"].AsUInt64();
++      record.kernels.push_back(parse_pc_coverage_kernel(object));
++    } else {
++      record.dispatches = object["dispatches"].AsUInt64();
++      record.incomplete_dispatches = object["incomplete_dispatches"].AsUInt64();
++      record.complete = object["complete"].AsBool();
++      const auto kernels = object["kernels"].AsVector();
++      for (size_t i = 0; i < kernels.size(); ++i) {
++        ParsedPcCoverageKernel kernel = parse_pc_coverage_kernel(kernels[i].AsMap());
++        kernel.dispatches = kernels[i].AsMap()["dispatches"].AsUInt64();
++        kernel.incomplete_dispatches = kernels[i].AsMap()["incomplete_dispatches"].AsUInt64();
++        record.kernels.push_back(std::move(kernel));
++      }
++    }
++    records.push_back(std::move(record));
++  }
++  return records;
++}
++
++TEST(PcCoveragePluginTest, ReportsExecutedProgramCountersOfARunKernel) {
++  PluginFixture f;
++  ASSERT_NO_FATAL_FAILURE(f.initialize(/*num_wf_slots=*/1));
++  PluginSinkConfig sink_config;
++  StringSink &sink = sink_config.emplace<StringSink>();
++  f.plugin_group_ = std::make_shared<ExecutionPluginGroup>(std::move(sink_config));
++  ASSERT_TRUE(f.plugin_group_->add(std::make_unique<plugins::pc_coverage::PcCoveragePlugin>()));
++  f.soc->set_plugin_group(f.plugin_group_);
++  f.plugin_group_->onInit();
++
++  const uint32_t code[] = {S_NOP, S_NOP, S_NOP, S_ENDPGM};
++  f.run_kernel(code, 4);
++  f.shutdown();
++
++  const auto records = parse_pc_coverage_jsonl(sink.str());
++  ASSERT_EQ(records.size(), 2u);
++  EXPECT_EQ(records[0].record, "dispatch");
++  ASSERT_EQ(records[0].kernels.size(), 1u);
++  const auto &kernel = records[0].kernels[0];
++  EXPECT_EQ(kernel.wave_instructions, 4u);
++  // Four instructions of four bytes, each reached once, starting at the entry.
++  ASSERT_EQ(kernel.pcs.size(), 4u);
++  for (size_t i = 0; i < kernel.pcs.size(); ++i) {
++    EXPECT_EQ(kernel.pcs[i].first, kernel.entry_offset + static_cast<int64_t>(4 * i));
++    EXPECT_EQ(kernel.pcs[i].second, 1u);
++  }
++
++  EXPECT_EQ(records[1].record, "summary");
++  EXPECT_EQ(records[1].dispatches, 1u);
++  EXPECT_TRUE(records[1].complete);
++  ASSERT_EQ(records[1].kernels.size(), 1u);
++  EXPECT_EQ(records[1].kernels[0].pcs, kernel.pcs);
++}
++
++TEST(PcCoveragePluginTest, ReportsOffsetsFromTheKernelDescriptorAndSumsAKernelsDispatches) {
++  PluginFixture f;
++  ASSERT_NO_FATAL_FAILURE(f.initialize(/*num_wf_slots=*/1));
++  PluginSinkConfig sink_config;
++  StringSink &sink = sink_config.emplace<StringSink>();
++  ExecutionPluginGroup group(std::move(sink_config));
++  ASSERT_TRUE(group.add(std::make_unique<plugins::pc_coverage::PcCoveragePlugin>()));
++
++  amdgpu::Wavefront *slot = f.cu()->dispatch_wf(/*wg_id=*/1, /*pc=*/0, /*sgprs=*/104, /*vgprs=*/32);
++  ASSERT_NE(slot, nullptr);
++  amdgpu::Wavefront &wf = *slot;
++  InstructionMixTestInstruction inst(amdgpu::Operation::S_NOP, "s_nop", SALU);
++
++  // One kernel, loaded with its descriptor at 0x7000 and its code before and
++  // after it. Dispatch 1 takes one path, dispatch 2 another, dispatch 3 never
++  // ends.
++  KernelDispatchInfo info;
++  info.kernel_object = 0x7000;
++  info.entry_pc = 0x8000;
++  info.kernel_symbol = "kernel";
++  const std::vector<std::vector<uint64_t>> paths = {
++      {0x8000, 0x8004, 0x8004}, {0x8000, 0x8008}, {0x6ffc}};
++  for (uint32_t dispatch_id = 1; dispatch_id <= paths.size(); ++dispatch_id) {
++    info.dispatch_id = dispatch_id;
++    group.onAmdgpuDispatchPacketProcessed(info);
++    wf.set_dispatch_id(dispatch_id);
++    group.onAmdgpuWavefrontDispatched(wf);
++    for (const uint64_t pc : paths[dispatch_id - 1]) {
++      group.onAmdgpuBeforeExecuteInstruction(pc, inst, wf);
++    }
++    group.onAmdgpuWavefrontHalted(wf);
++    if (dispatch_id != 3) {
++      group.onAmdgpuDispatchExecutionEnd(dispatch_id);
++    }
++  }
++  group.onShutdown();
++
++  using Pcs = std::vector<std::pair<int64_t, uint64_t>>;
++  const auto records = parse_pc_coverage_jsonl(sink.str());
++  ASSERT_EQ(records.size(), 3u);
++  EXPECT_EQ(records[0].dispatch_id, 1u);
++  EXPECT_EQ(records[0].kernels[0].kernel_symbol, "kernel");
++  EXPECT_EQ(records[0].kernels[0].kernel_object, 0x7000u);
++  EXPECT_EQ(records[0].kernels[0].entry_offset, 0x1000);
++  EXPECT_EQ(records[0].kernels[0].pcs, (Pcs{{0x1000, 1}, {0x1004, 2}}));
++  // A recycled wave slot does not carry the previous dispatch's counts over.
++  EXPECT_EQ(records[1].dispatch_id, 2u);
++  EXPECT_EQ(records[1].kernels[0].pcs, (Pcs{{0x1000, 1}, {0x1008, 1}}));
++
++  const auto &summary = records[2];
++  EXPECT_EQ(summary.record, "summary");
++  EXPECT_EQ(summary.dispatches, 2u);
++  EXPECT_EQ(summary.incomplete_dispatches, 1u);
++  EXPECT_FALSE(summary.complete);
++  ASSERT_EQ(summary.kernels.size(), 1u);
++  EXPECT_EQ(summary.kernels[0].dispatches, 2u);
++  EXPECT_EQ(summary.kernels[0].incomplete_dispatches, 1u);
++  EXPECT_EQ(summary.kernels[0].wave_instructions, 6u);
++  // Ascending, and signed: code can precede its descriptor.
++  EXPECT_EQ(summary.kernels[0].pcs, (Pcs{{-4, 1}, {0x1000, 2}, {0x1004, 2}, {0x1008, 1}}));
++}
++
++TEST(PcCoveragePluginTest, KeepsKernelsLoadedAtOneAddressApartBySymbol) {
++  PluginFixture f;
++  ASSERT_NO_FATAL_FAILURE(f.initialize(/*num_wf_slots=*/1));
++  PluginSinkConfig sink_config;
++  StringSink &sink = sink_config.emplace<StringSink>();
++  ExecutionPluginGroup group(std::move(sink_config));
++  ASSERT_TRUE(group.add(std::make_unique<plugins::pc_coverage::PcCoveragePlugin>()));
++
++  amdgpu::Wavefront *slot = f.cu()->dispatch_wf(/*wg_id=*/1, /*pc=*/0, /*sgprs=*/104, /*vgprs=*/32);
++  ASSERT_NE(slot, nullptr);
++  amdgpu::Wavefront &wf = *slot;
++  InstructionMixTestInstruction inst(amdgpu::Operation::S_NOP, "s_nop", SALU);
++
++  // A code object is unloaded and another takes its addresses.
++  KernelDispatchInfo info;
++  info.kernel_object = 0x7000;
++  info.entry_pc = 0x8000;
++  const std::vector<std::pair<std::string, uint64_t>> dispatches = {
++      {"second", 0x8004}, {"first", 0x8000}, {"second", 0x8008}};
++  for (uint32_t dispatch_id = 1; dispatch_id <= dispatches.size(); ++dispatch_id) {
++    info.dispatch_id = dispatch_id;
++    info.kernel_symbol = dispatches[dispatch_id - 1].first;
++    group.onAmdgpuDispatchPacketProcessed(info);
++    wf.set_dispatch_id(dispatch_id);
++    group.onAmdgpuWavefrontDispatched(wf);
++    group.onAmdgpuBeforeExecuteInstruction(dispatches[dispatch_id - 1].second, inst, wf);
++    group.onAmdgpuWavefrontHalted(wf);
++    group.onAmdgpuDispatchExecutionEnd(dispatch_id);
++  }
++  group.onShutdown();
++
++  using Pcs = std::vector<std::pair<int64_t, uint64_t>>;
++  const auto records = parse_pc_coverage_jsonl(sink.str());
++  ASSERT_EQ(records.size(), 4u);
++  const auto &summary = records[3];
++  EXPECT_TRUE(summary.complete);
++  // Ordered by address and then by symbol, whatever order they ran in.
++  ASSERT_EQ(summary.kernels.size(), 2u);
++  EXPECT_EQ(summary.kernels[0].kernel_symbol, "first");
++  EXPECT_EQ(summary.kernels[0].dispatches, 1u);
++  EXPECT_EQ(summary.kernels[0].pcs, (Pcs{{0x1000, 1}}));
++  EXPECT_EQ(summary.kernels[1].kernel_symbol, "second");
++  EXPECT_EQ(summary.kernels[1].dispatches, 2u);
++  EXPECT_EQ(summary.kernels[1].pcs, (Pcs{{0x1004, 1}, {0x1008, 1}}));
++}
++
+ class AsyncEventPlugin final : public ExecutionPlugin {
+ public:
+   explicit AsyncEventPlugin(std::string name = "async-events") : ExecutionPlugin(std::move(name)) {}
