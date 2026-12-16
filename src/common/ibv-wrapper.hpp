@@ -287,7 +287,7 @@ private:
     int (*destroy_qp)(struct ibv_qp* qp);
   };
 
-  struct ibv_funcs_t funcs_{};
+  struct ibv_funcs_t funcs_ {};
   void* ibv_handle_{nullptr};
 
   /** What reg_mr() needs from the GPU runtime. Set up by the constructor;
