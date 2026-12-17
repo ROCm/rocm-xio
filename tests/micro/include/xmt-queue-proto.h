@@ -34,8 +34,8 @@ __host__ __device__ inline uint64_t word_at(uint32_t thread, uint32_t slot,
 /* ---- enqueue and dequeue ---------------------------------------------- */
 
 template <uint32_t Size, bool Fence>
-__global__ inline void enqueue_kernel(uint8_t* ring, uint32_t depth,
-                                      uint32_t threads) {
+__global__ void enqueue_kernel(uint8_t* ring, uint32_t depth,
+                               uint32_t threads) {
   uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= threads)
     return;
@@ -49,8 +49,8 @@ __global__ inline void enqueue_kernel(uint8_t* ring, uint32_t depth,
 }
 
 template <uint32_t Size>
-__global__ inline void dequeue_kernel(const uint8_t* ring, uint64_t* sums,
-                                      uint32_t depth, uint32_t threads) {
+__global__ void dequeue_kernel(const uint8_t* ring, uint64_t* sums,
+                               uint32_t depth, uint32_t threads) {
   uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= threads)
     return;
@@ -119,7 +119,7 @@ struct Trip {
 };
 
 /* The live protocol. A window of 1 is lock-step: post, ring, wait. */
-__global__ inline void roundtrip_kernel(Trip trip) {
+__global__ void roundtrip_kernel(Trip trip) {
   uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= trip.threads)
     return;

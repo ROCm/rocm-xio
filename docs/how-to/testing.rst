@@ -504,10 +504,10 @@ NIC and GPU hardware.
 Micro tests on an emulated GPU
 ==============================
 
-``tests/micro`` holds 900 small GPU tests of the primitives the endpoints are
+``tests/micro`` holds 954 small GPU tests of the primitives the endpoints are
 built from: the queue and doorbell helpers of ``xio.h``, the data pattern, a GPU
-kernel driving NVMe queues, and two GPUs at once. They need no GPU, NIC or
-drive: the host needs Docker, Python 3 and ``/dev/kvm``.
+kernel driving NVMe queues, two GPUs at once, and SDMA queues. They need no GPU,
+NIC or drive: the host needs Docker, Python 3 and ``/dev/kvm``.
 
 The same binaries, compiled for the emulated GPU, run in two tiers. The
 ``local`` tier runs them under the GPU emulator with no virtual machine and with
