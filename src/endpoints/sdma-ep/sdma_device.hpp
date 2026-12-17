@@ -461,8 +461,13 @@ __host__ inline SdmaRingPacket SdmaRingPacketAt(const uint32_t* dw,
  * as visit(absoluteDw, dwords, packet); a packet cut off by |endDw| is passed
  * with packet.dwords == 0 and ends the walk.
  *
+ * @tparam Visitor  Callable as visit(uint64_t, const uint32_t*,
+ *                  const SdmaRingPacket&).
  * @param ring       Ring buffer base.
  * @param ringDwords Ring size in DWORDs.
+ * @param beginDw    Absolute DWORD index of the first packet.
+ * @param endDw      Absolute DWORD index one past the last DWORD to walk.
+ * @param visit      Called once per packet, in ring order.
  */
 template <typename Visitor>
 __host__ void ForEachSdmaRingPacket(const uint32_t* ring, uint64_t ringDwords,
