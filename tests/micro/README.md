@@ -22,8 +22,8 @@ A micro VM has every device, so there the same absence is a failure.
 
 Measured on an Alola storage node (32 cores) on 2026-12-11, with the rocjitsu
 image that has the pc-coverage plugin: 900 cases, 459 of which pass in the
-`local` tier and 858 in the `vm` tier. `xmt-sdma` has been added since: 69
-cases, 15 of which pass in the `local` tier and 37 in the `vm` tier, where 32
+`local` tier and 858 in the `vm` tier. `xmt-sdma` has been added since: 71
+cases, 15 of which pass in the `local` tier and 39 in the `vm` tier, where 32
 are known issues. The `run` step
 took 12.6 s of wall clock for both tiers, five containers and five micro VMs,
 eight at a time. A VM took 7.4 to 12.6 s, its device servers included, and its
@@ -124,10 +124,10 @@ Cases, and how many pass in each tier (2026-12-11):
 | `xmt-doorbell` | 459   | 203     | 417  | Kernels ringing a device register |
 | `xmt-nvme`     | 92    | 29      | 92   | A kernel driving NVMe queues      |
 | `xmt-twogpu`   | 65    | 23      | 65   | Two GPUs, alone and together      |
-| `xmt-sdma`     | 69    | 15      | 37   | SDMA queues and their packets     |
-| Total          | 969   | 474     | 895  |                                   |
+| `xmt-sdma`     | 71    | 15      | 39   | SDMA queues and their packets     |
+| Total          | 971   | 474     | 897  |                                   |
 
-The rest are skipped by need in the `local` tier (495) and are known issues in
+The rest are skipped by need in the `local` tier (497) and are known issues in
 the `vm` tier (74: 42 in `xmt-doorbell`, 32 in `xmt-sdma`).
 
 **`xmt-smoke`** is what fails first when the environment is wrong: a device is
@@ -203,24 +203,28 @@ tier only.
 engine of the emulated GPU. A queue is made through KFD, so these cases need a
 VM and the `local` tier skips them, all but `reserve`; the sources of sdma-ep
 are compiled into the binary. `host` puts the packets from the CPU through the
-host handle and rings the doorbell. `dev` puts them from a GPU kernel with the
-helpers of `sdma_device.hpp`, a copy, a copy and a signal or a counter, and a
-signal alone, from one producer and from up to 16 waves that take turns on the
-ring, between device and host memory in each direction. `dev/wrap` skips ahead
-with NOP packets to a few bytes from the end of the 8 MiB ring and puts copies
-across it. The one thing a kernel cannot do on the emulated GPU is ring the
-doorbell of its own GPU: that store never retires, and the kernel hangs in it
-(`kernel-doorbell`). So the `dev` cases run the device code on a copy of the
-queue handle whose doorbell is a word of host memory, which the host rings once
-the kernel is done: all of a submission but that store. The cases that put a
-copy with a signal or a counter in one packet fail on gfx1250, where the
-emulated engine makes the copy and never applies the signal; see Known issues.
-`reserve` puts each kind of packet, alone and three in a row, on a ring in plain
-device memory with no engine behind it, and reads back what the producer
-reserved, committed, stored to the doorbell and placed: all four must be the
-bytes of the packets, and a fused copy must announce its signal in its header
-only when it has one. A producer that reserves more than it places leaves the
-next one waiting for ever. These need no queue, so they run in both tiers.
+host handle and rings the doorbell. `host/channels` makes several host queues
+for one pair, checks that their count grows and never shrinks, and puts a copy
+that waits on a flag on one channel and a plain copy on another: the plain copy
+must complete while the first waits, and the first once the flag is set. `dev`
+puts them from a GPU kernel with the helpers of `sdma_device.hpp`, a copy, a
+copy and a signal or a counter, and a signal alone, from one producer and from
+up to 16 waves that take turns on the ring, between device and host memory in
+each direction. `dev/wrap` skips ahead with NOP packets to a few bytes from the
+end of the 8 MiB ring and puts copies across it. The one thing a kernel cannot
+do on the emulated GPU is ring the doorbell of its own GPU: that store never
+retires, and the kernel hangs in it (`kernel-doorbell`). So the `dev` cases run
+the device code on a copy of the queue handle whose doorbell is a word of host
+memory, which the host rings once the kernel is done: all of a submission but
+that store. The cases that put a copy with a signal or a counter in one packet
+fail on gfx1250, where the emulated engine makes the copy and never applies the
+signal; see Known issues. `reserve` puts each kind of packet, alone and three in
+a row, on a ring in plain device memory with no engine behind it, and reads back
+what the producer reserved, committed, stored to the doorbell and placed: all
+four must be the bytes of the packets, and a fused copy must announce its signal
+in its header only when it has one. A producer that reserves more than it places
+leaves the next one waiting for ever. These need no queue, so they run in both
+tiers.
 
 ## Writing a case
 

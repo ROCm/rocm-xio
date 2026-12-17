@@ -7,7 +7,8 @@
  *
  *   queue            the queue is made and has a handle
  *   host             the CPU puts the packets and rings the doorbell: the
- *                    host handle of sdma-ep
+ *                    host handle of sdma-ep, and several host queues
+ *                    (channels) for one pair
  *   dev              a GPU kernel puts the packets with the helpers of
  *                    sdma_device.hpp (ReserveQueueSpace, placePacket,
  *                    submitPacket) and the host rings the doorbell
@@ -688,6 +689,65 @@ XMT_REGISTER(sdma) {
                XMT_CHECK_EQ(ctx, memcmp(dst.ptr, want.data(), size), 0);
              });
   }
+
+  /* Several host queues, channels, for one pair. initHostQueue grows the pair
+   * to a count and never removes any. The cases above each made a channel,
+   * so count from what there is. */
+  xmt::add("sdma/host/channels/count", kNeeds, [](xmt::Ctx& ctx) {
+    XMT_REQUIRE(ctx, xio::sdma_ep::initEndpoint() == 0);
+    const int before = xio::sdma_ep::getHostChannelCount(0, 0);
+    XMT_REQUIRE(ctx, xio::sdma_ep::initHostQueue(0, 0, before + 1) == 0);
+    XMT_CHECK_EQ(ctx, xio::sdma_ep::getHostChannelCount(0, 0), before + 1);
+    XMT_CHECK(ctx, xio::sdma_ep::initHostQueue(0, 0, before + 1) == 0);
+    XMT_CHECK_EQ(ctx, xio::sdma_ep::getHostChannelCount(0, 0), before + 1);
+    XMT_CHECK(ctx, xio::sdma_ep::initHostQueue(0, 0, 1) == 0);
+    XMT_CHECK_EQ(ctx, xio::sdma_ep::getHostChannelCount(0, 0), before + 1);
+    XMT_CHECK(ctx, xio::sdma_ep::initHostQueue(0, 0, 0) != 0);
+    XMT_CHECK_EQ(ctx, xio::sdma_ep::getHostChannelCount(0, 1), 0);
+  });
+
+  /* Each channel is an ordered queue of its own: a copy that waits on a flag
+   * holds back what is behind it on its channel and nothing on another. The
+   * last two channels, so that a channel left waiting is not one a case
+   * above uses. */
+  xmt::add("sdma/host/channels/independent", kNeeds, [](xmt::Ctx& ctx) {
+    XMT_REQUIRE(ctx, xio::sdma_ep::initEndpoint() == 0);
+    XMT_REQUIRE(ctx, xio::sdma_ep::initHostQueue(0, 0, 2) == 0);
+    const int n = xio::sdma_ep::getHostChannelCount(0, 0);
+    XMT_REQUIRE(ctx, n >= 2);
+    const size_t size = 4096;
+    Buf src_a(kDevice, size), src_b(kDevice, size);
+    HostAlloc dst_a(size), dst_b(size);
+    HostAlloc gate(sizeof(uint64_t));
+    HostAlloc done_a(sizeof(uint64_t)), done_b(sizeof(uint64_t));
+    XMT_REQUIRE(ctx, src_a.ok() && src_b.ok() && dst_a.ok() && dst_b.ok() &&
+                       gate.ok() && done_a.ok() && done_b.ok());
+    std::vector<uint8_t> want_a = pattern(size, 0xa1);
+    std::vector<uint8_t> want_b = pattern(size, 0xb2);
+    std::vector<uint8_t> zeros(size, 0);
+    XMT_HIP(ctx, src_a.put(want_a.data(), size));
+    XMT_HIP(ctx, src_b.put(want_b.data(), size));
+    volatile uint64_t* a = (volatile uint64_t*)done_a.ptr;
+    volatile uint64_t* b = (volatile uint64_t*)done_b.ptr;
+
+    auto waiting = xio::sdma_ep::getHostHandle(0, 0, n - 2);
+    auto free_one = xio::sdma_ep::getHostHandle(0, 0, n - 1);
+    waiting.wait_flag_then_put((uint32_t*)gate.ptr, (uint32_t)1, dst_a.ptr,
+                               src_a.ptr(), size);
+    waiting.signal((uint64_t*)done_a.ptr, (uint64_t)1);
+    free_one.put_signal(dst_b.ptr, src_b.ptr(), size, (uint64_t*)done_b.ptr,
+                        (uint64_t)1);
+
+    XMT_CHECK(ctx, wait_for(b, 1));
+    XMT_CHECK_EQ(ctx, memcmp(dst_b.ptr, want_b.data(), size), 0);
+    XMT_CHECK_EQ(ctx, *a, 0ull);
+    XMT_CHECK_EQ(ctx, memcmp(dst_a.ptr, zeros.data(), size), 0);
+
+    /* Set the flag whatever happened above, so that the channel drains. */
+    *(volatile uint32_t*)gate.ptr = 1;
+    XMT_CHECK(ctx, wait_for(a, 1));
+    XMT_CHECK_EQ(ctx, memcmp(dst_a.ptr, want_a.data(), size), 0);
+  });
 
   /* A kernel builds the packets; the host rings the doorbell. */
   for (size_t size : {1ul, 4ul, 64ul, 4096ul, 65536ul, 1048576ul}) {
