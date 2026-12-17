@@ -899,6 +899,7 @@ OPA
 PVRDMA
 Paravirtualized
 Pensando
+PSN
 QP
 QPs
 QueuePair
@@ -929,6 +930,7 @@ ibverbs
 mlx
 natively
 pvrdma
+psn
 qp
 queueMem
 recv
