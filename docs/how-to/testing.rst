@@ -113,6 +113,10 @@ These run in CI without hardware:
   functions and the GPU runtime faked: the dma-buf attempt, the fall-back to
   plain registration, the file descriptor of a failed attempt, and the
   verdict each outcome leaves
+- ``test-rdma-psn`` -- the initial PSN of a queue pair, with ``modify_qp``
+  faked: ``ROCXIO_LOCAL_PSN`` is the send PSN and is advertised, the peer's
+  PSN is the one expected, a loopback queue pair expects what it sends, and
+  the value is 24 bits
 - ``test-rdma-topology`` -- PCIe address parsing:
   ``ExtractBusNumber``, ``GetBusIdDistance``, ``GetLcaDepth``
 - ``test-extract-endpoint`` -- CLI argument parser:

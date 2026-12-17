@@ -471,6 +471,8 @@ int Backend::mlx5_devx_connect(const DestInfo& remote) {
     DEVX_SET(qpc, qpc, retry_count, 7);
     DEVX_SET(qpc, qpc, rnr_retry, 7);
     DEVX_SET(qpc, qpc, primary_address_path.ack_timeout, 14);
+    // The verbs path programs the send PSN from attr.sq_psn at RTR->RTS.
+    DEVX_SET(qpc, qpc, next_send_psn, local_psn_);
     if (s->fn.obj_modify(s->qp_obj, in, sizeof(in), out, sizeof(out)) != 0) {
       fprintf(stderr,
               "rdma_ep::mlx5: devx: RTR2RTS failed (%s, status=0x%x "

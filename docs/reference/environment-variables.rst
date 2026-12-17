@@ -58,6 +58,31 @@ Device configuration
 
      ROCXIO_NVME_DEVICE=/dev/nvme2 ctest -R nvme
 
+RDMA queue pairs
+----------------
+
+``ROCXIO_LOCAL_PSN``
+  The initial packet sequence number (PSN) that the RDMA endpoint's queue
+  pair sends from. Decimal integer; the default is **0**, which keeps the
+  behaviour of earlier releases. Values are taken modulo 2\ :sup:`24`, the
+  size of the PSN space, and a value that is not a number is ignored.
+
+  The value is programmed as the send PSN of the queue pair, advertised to the
+  peer in the local connection information, and used to seed the providers'
+  own send-PSN tracking. What the peer advertises is the PSN this side
+  expects to receive from, so the two sides may use different values. Set it
+  when connecting to a peer that expects a PSN other than 0.
+
+  In a two-node run, set it on each node before starting; the value reaches
+  the peer through the TCP connection information exchange, which carries it
+  since this variable was added. Both nodes must run the same build, as the
+  size of that message changed.
+
+  .. code-block:: bash
+
+     ROCXIO_LOCAL_PSN=111111 sudo ./build/xio-tester rdma-ep \
+       --provider mlx5 --device mlx5_0 --loopback
+
 Interaction with ROCm variables
 -------------------------------
 

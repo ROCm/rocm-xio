@@ -388,6 +388,7 @@ int main(int argc, char** argv) {
   local_msg.rkey = backend.get_rkey();
   local_msg.lid = static_cast<uint16_t>(local_dest.lid);
   local_msg.pad = 0;
+  local_msg.psn = static_cast<uint32_t>(local_dest.psn);
   local_msg.remote_addr = reinterpret_cast<uint64_t>(reg_buf);
   memcpy(local_msg.gid, local_dest.gid.raw, 16);
 
@@ -408,7 +409,7 @@ int main(int argc, char** argv) {
   DestInfo peer{};
   peer.lid = remote_msg.lid;
   peer.qpn = remote_msg.qpn;
-  peer.psn = 0;
+  peer.psn = static_cast<int>(remote_msg.psn);
   memcpy(peer.gid.raw, remote_msg.gid, 16);
 
   ret = backend.connect_to_peer(peer);
