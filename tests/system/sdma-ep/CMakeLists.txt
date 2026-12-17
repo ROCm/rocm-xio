@@ -2,9 +2,10 @@
 #
 # SPDX-License-Identifier: MIT
 
-# System tests for the sdma-ep endpoint. They need two GPUs with peer access
-# and /dev/kfd, and skip (exit code 77) when those are missing.
+# System tests for the sdma-ep endpoint. They skip (exit code 77) without
+# what they need.
 
+# Two GPUs with peer access, and /dev/kfd.
 xio_add_test(
   NAME test-sdma-host-channels
   SOURCE test-sdma-host-channels.hip
@@ -13,3 +14,15 @@ xio_add_test(
   INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/sdma-ep
   GPU
 )
+
+# A GPU. Only a build with the OSS7 packets has the fused copy it checks.
+if(XIO_SDMA_OSS7)
+  xio_add_test(
+    NAME test-sdma-oss7-reservation
+    SOURCE test-sdma-oss7-reservation.hip
+    LABELS system sdma
+    TIMEOUT 30
+    INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/sdma-ep
+    GPU
+  )
+endif()

@@ -441,7 +441,10 @@ Host-initiated channels
 ^^^^^^^^^^^^^^^^^^^^^^^
 
 A GPU pair can have several independent host-initiated queues (channels), so
-a packet waiting on a flag in one does not hold back the others.
+a packet waiting on a flag in one does not hold back the others. The channels
+of a pair share its SDMA engine: they add independence, not bandwidth.
+``initHostQueue`` grows a pair to at least the count asked for and never
+removes a channel.
 
 .. code-block:: cpp
 

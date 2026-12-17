@@ -20,6 +20,13 @@
   device or the CPU) and what is rung (`--ringee`, the ringee, QEMU's
   pci-testdev or NVMe, or any PCI device), and `ring --preset` runs a whole
   named scenario, listed with its explicit command by `presets`.
+- `sdma-ep`: several host-initiated queues (channels) for one GPU pair.
+  `initHostQueue(src, dst, numChannels)` grows a pair to at least that many
+  channels and never removes one, and `getHostChannelCount(src, dst)` says how
+  many there are. Each channel is an ordered queue of its own, so a copy that
+  waits on a flag in one does not hold back the others; the channels of a pair
+  share its SDMA engine. In Python, `create_host_queue` takes `num_channels`
+  and returns the highest channel index, and `get_host_channel_count` is new.
 
 ### Changed
 

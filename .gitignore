@@ -74,3 +74,6 @@ __pycache__/
 # LLVM profiling data
 default.profraw
 overnight-*
+
+# pyspelling's compiled word list
+dictionary.dic

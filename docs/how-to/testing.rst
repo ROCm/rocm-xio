@@ -159,6 +159,9 @@ System tests
 - ``test-sdma-oss7-reservation`` -- only in a build with the OSS7 SDMA packets:
   a GPU kernel reserves exactly the bytes of the copy it puts on a ring, with
   and without a signal
+- ``test-sdma-host-channels`` -- needs two GPUs with peer access: the count of
+  host-initiated channels of a GPU pair as it grows, and a copy on one channel
+  completing while another channel waits on a flag
 
 Hardware tests
 --------------
