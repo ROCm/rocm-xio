@@ -159,6 +159,9 @@ System tests
 - ``test-sdma-oss7-reservation`` -- only in a build with the OSS7 SDMA packets:
   a GPU kernel reserves exactly the bytes of the copy it puts on a ring, with
   and without a signal
+- ``test-sdma-host-channels`` -- needs two GPUs with peer access: the count of
+  host-initiated channels of a GPU pair as it grows, and a copy on one channel
+  completing while another channel waits on a flag
 
 Hardware tests
 --------------
@@ -518,7 +521,7 @@ NIC and GPU hardware.
 Micro tests on an emulated GPU
 ==============================
 
-``tests/micro`` holds 969 small GPU tests of the primitives the endpoints are
+``tests/micro`` holds 971 small GPU tests of the primitives the endpoints are
 built from: the queue and doorbell helpers of ``xio.h``, the data pattern, a GPU
 kernel driving NVMe queues, two GPUs at once, and SDMA queues. They need no GPU,
 NIC or drive: the host needs Docker, Python 3 and ``/dev/kvm``.
