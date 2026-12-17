@@ -131,6 +131,13 @@ These run in CI without hardware:
   defaults, and validation rules
 - ``test-sdma-packet-layout`` -- SDMA packet sizes, offsets, and
   opcode constants
+- ``test-sdma-oss7-fused-copy`` -- the OSS7 fused copy: what the builder fills
+  in, the stream form of its four lengths and the round trip, and the ring
+  walker on a packet that wraps the ring and on one that is cut off
+- ``test-sdma-peer-engine`` -- SDMA engine selection for a KFD peer link: the
+  recommendation mask, an existing mapping, and the PCIe fallback
+- ``test-sdma-queue-type`` -- the KFD queue type for each scheduling policy,
+  with the node query faked
 - ``test-script-*`` -- ``bash -n`` syntax checks for build, test,
   udev, and DKMS helper scripts
 
@@ -145,6 +152,9 @@ System tests
   ``endTimes`` and the aggregate ``XioTimingStats`` are populated
 - ``test-ep-emulate-delay`` -- Asserts that a fixed CPU response
   delay is honoured
+- ``test-sdma-oss7-reservation`` -- only in a build with the OSS7 SDMA packets:
+  a GPU kernel reserves exactly the bytes of the copy it puts on a ring, with
+  and without a signal
 
 Hardware tests
 --------------

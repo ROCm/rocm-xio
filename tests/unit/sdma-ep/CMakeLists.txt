@@ -7,7 +7,7 @@
 
 xio_add_test(
   NAME test-sdma-peer-engine
-  SOURCE test-sdma-peer-engine.cpp
+  SOURCE test-sdma-peer-engine.hip
   LABELS unit sdma
   TIMEOUT 30
   INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/sdma-ep
@@ -45,7 +45,7 @@ endif()
 
 xio_add_test(
   NAME test-sdma-queue-type
-  SOURCE test-sdma-queue-type.cpp
+  SOURCE test-sdma-queue-type.hip
   LABELS unit sdma
   TIMEOUT 30
 )

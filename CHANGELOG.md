@@ -30,6 +30,20 @@
   to a peer at the system-scope fence that follows: the one in `XioComDoorbell`
   and `ringDoorbell`, a release-ordered system-scope atomic store, or `Fence =
   true`. Code that enqueued with no fence and no doorbell must add one.
+- `sdma-ep` with OSS7 packets (gfx1250): the fused copy-and-signal packet is
+  written in its stream form, the header and then only the wait and signal
+  sections its bits announce (7, 12, 14 or 19 DWORDs), with system scope. It was
+  always 19 DWORDs with a zeroed wait block, which the engine read as a copy
+  from address 0. The producer reserves the length it emits, so a `putSignal`
+  with a null signal no longer leaves the next producer waiting, and the ring
+  dump decodes the packet at its real length.
+- `sdma-ep`: a PCIe peer link for which KFD recommends no SDMA engine uses
+  local engine 0, where queue creation failed with "No valid SDMA engine found
+  for GPU pair". A link that forbids peer-to-peer DMA still fails.
+- `sdma-ep`: under direct KFD scheduling (`amdgpu.sched_policy=2`) a queue is
+  requested as an ordinary SDMA queue and KFD chooses the engine; a queue
+  requested by engine id got a compute queue descriptor there. Under that
+  policy an engine that is not a local PCIe one is refused.
 - `rdma-ep`: dma-buf memory registration no longer depends on the kernel
   config alone. Kernels from 7.1 removed `CONFIG_DMABUF_MOVE_NOTIFY`, which
   made the old scan conclude that dma-buf was unsupported and left GPU memory

@@ -39,9 +39,16 @@ find_rocm
 build_xio_tester
 
 banner "Building sdma-ep unit tests and integration examples"
+# Every test labelled sdma has to be built here: ctest reports one that is
+# not as "Not Run", which fails the job.
+sdma_targets=(test-sdma-config test-sdma-packet-layout
+    test-sdma-oss7-fused-copy test-sdma-peer-engine test-sdma-queue-type)
+# Only a build with the OSS7 packets has this one.
+if grep -q '^XIO_SDMA_OSS7:BOOL=ON' "${BUILD_DIR}/CMakeCache.txt"; then
+    sdma_targets+=(test-sdma-oss7-reservation)
+fi
 cmake --build "${BUILD_DIR}" \
-    --target test-sdma-config test-sdma-packet-layout \
-    test-sdma-oss7-fused-copy \
+    --target "${sdma_targets[@]}" \
     --parallel "$(( $(nproc) > 2 ? 2 : $(nproc) ))"
 
 load_kernel_module
@@ -57,9 +64,9 @@ gpu_bringup
 banner "Running sdma-ep unit tests"
 cd "${BUILD_DIR}"
 
-# Unit tests (test-sdma-config, test-sdma-packet-layout,
-# test-sdma-oss7-fused-copy) run on CPU
-# and cover packet builder correctness without hardware.
+# The unit tests run on the CPU and cover the packet builders, the OSS7
+# stream form, engine selection and the queue type without hardware.
+# test-sdma-oss7-reservation needs a GPU and is skipped without one.
 # Wrap with a wall-clock timeout: xio-tester can block in KFD/HSA
 # syscalls that ignore SIGTERM.
 timeout --kill-after=30 300 \
