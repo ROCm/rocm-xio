@@ -6,6 +6,14 @@
 # remain in tests/system since they require a HIP-capable GPU.
 
 xio_add_test(
+  NAME test-sdma-peer-engine
+  SOURCE test-sdma-peer-engine.hip
+  LABELS unit sdma
+  TIMEOUT 30
+  INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/sdma-ep
+)
+
+xio_add_test(
   NAME test-sdma-config
   SOURCE test-sdma-config.hip
   LABELS unit sdma
@@ -34,3 +42,10 @@ xio_add_test(
 if(NOT XIO_SDMA_OSS7)
   target_compile_definitions(test-sdma-oss7-fused-copy PRIVATE XIO_SDMA_OSS7=1)
 endif()
+
+xio_add_test(
+  NAME test-sdma-queue-type
+  SOURCE test-sdma-queue-type.hip
+  LABELS unit sdma
+  TIMEOUT 30
+)

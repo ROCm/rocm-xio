@@ -22,8 +22,9 @@ A micro VM has every device, so there the same absence is a failure.
 
 Measured on an Alola storage node (32 cores) on 2026-12-11, with the rocjitsu
 image that has the pc-coverage plugin: 900 cases, 459 of which pass in the
-`local` tier and 858 in the `vm` tier. `xmt-sdma` has been added since: 54
-cases, 22 of which pass in the `vm` tier and 32 are known issues. The `run` step
+`local` tier and 858 in the `vm` tier. `xmt-sdma` has been added since: 69
+cases, 15 of which pass in the `local` tier and 37 in the `vm` tier, where 32
+are known issues. The `run` step
 took 12.6 s of wall clock for both tiers, five containers and five micro VMs,
 eight at a time. A VM took 7.4 to 12.6 s, its device servers included, and its
 two GPUs were ready 4.4 to 4.8 s after the kernel started. One VM carrying every
@@ -55,7 +56,7 @@ tests/micro/xio-micro all --guest-image xio-micro-guest:local --coverage
 | Test            | What                                                  |
 | --------------- | ----------------------------------------------------- |
 | `micro-setup`   | Fixture: `xio-micro setup`: base, build, doorbell, image |
-| `micro-local-*` | One set of cases in the `local` tier, 12 sets         |
+| `micro-local-*` | One set of cases in the `local` tier, 13 sets         |
 | `micro-vm-*`    | Every case of one binary in a micro VM, 5 VMs         |
 | `micro-report`  | Fixture clean-up: `xio-micro report` over all sets    |
 
@@ -123,8 +124,8 @@ Cases, and how many pass in each tier (2026-12-11):
 | `xmt-doorbell` | 459   | 203     | 417  | Kernels ringing a device register |
 | `xmt-nvme`     | 92    | 29      | 92   | A kernel driving NVMe queues      |
 | `xmt-twogpu`   | 65    | 23      | 65   | Two GPUs, alone and together      |
-| `xmt-sdma`     | 54    | 0       | 22   | SDMA queues and their packets     |
-| Total          | 954   | 459     | 880  |                                   |
+| `xmt-sdma`     | 69    | 15      | 37   | SDMA queues and their packets     |
+| Total          | 969   | 474     | 895  |                                   |
 
 The rest are skipped by need in the `local` tier (495) and are known issues in
 the `vm` tier (74: 42 in `xmt-doorbell`, 32 in `xmt-sdma`).
@@ -199,21 +200,27 @@ live round trip at once. The peer cases need a real KFD and so run in the `vm`
 tier only.
 
 **`xmt-sdma`** runs the SDMA endpoint's queue and packet code against an SDMA
-engine of the emulated GPU. A queue is made through KFD, so every case needs a
-VM and the `local` tier skips them; the sources of sdma-ep are compiled into the
-binary. `host` puts the packets from the CPU through the host handle and rings
-the doorbell. `dev` puts them from a GPU kernel with the helpers of
-`sdma_device.hpp`, a copy, a copy and a signal or a counter, and a signal alone,
-from one producer and from up to 16 waves that take turns on the ring, between
-device and host memory in each direction. `dev/wrap` skips ahead with NOP
-packets to a few bytes from the end of the 8 MiB ring and puts copies across it.
-The one thing a kernel cannot do on the emulated GPU is ring the doorbell of its
-own GPU: that store never retires, and the kernel hangs in it
+engine of the emulated GPU. A queue is made through KFD, so these cases need a
+VM and the `local` tier skips them, all but `reserve`; the sources of sdma-ep
+are compiled into the binary. `host` puts the packets from the CPU through the
+host handle and rings the doorbell. `dev` puts them from a GPU kernel with the
+helpers of `sdma_device.hpp`, a copy, a copy and a signal or a counter, and a
+signal alone, from one producer and from up to 16 waves that take turns on the
+ring, between device and host memory in each direction. `dev/wrap` skips ahead
+with NOP packets to a few bytes from the end of the 8 MiB ring and puts copies
+across it. The one thing a kernel cannot do on the emulated GPU is ring the
+doorbell of its own GPU: that store never retires, and the kernel hangs in it
 (`kernel-doorbell`). So the `dev` cases run the device code on a copy of the
 queue handle whose doorbell is a word of host memory, which the host rings once
 the kernel is done: all of a submission but that store. The cases that put a
-copy with a signal or a counter in one packet fault the engine at address 0 on
-gfx1250; see Known issues.
+copy with a signal or a counter in one packet fail on gfx1250, where the
+emulated engine makes the copy and never applies the signal; see Known issues.
+`reserve` puts each kind of packet, alone and three in a row, on a ring in plain
+device memory with no engine behind it, and reads back what the producer
+reserved, committed, stored to the doorbell and placed: all four must be the
+bytes of the packets, and a fused copy must announce its signal in its header
+only when it has one. A producer that reserves more than it places leaves the
+next one waiting for ever. These need no queue, so they run in both tiers.
 
 ## Writing a case
 
@@ -416,18 +423,17 @@ Two more, in the SDMA endpoint and its emulation, are listed after them.
    of the submission in host memory. It is one case in the file,
    `sdma/kernel-doorbell/*`, and the reason sdma-ep's GPU path has not been
    exercised under rocjitsu. The `dev` cases step round it: see `xmt-sdma`.
-5. **The fused copy-and-signal packet of gfx1250 faults the engine.**
-   `putSignal`, `putCounter` and `putSignalCounter` emit one
-   `COPY_LINEAR_WAIT_SIGNAL_MI4` packet of 19 dwords whose unused wait block is
-   zero. The engine reads it as a copy of no bytes from address 0 to address 0,
-   amdgpu logs `no-retry page fault ... in page starting at address 0x0`, and
-   the process dies with signal 11. 31 cases, in the file as hangs because a
-   crash costs a restart. #238 compacts the packet, with which the fault is gone
-   and the data is copied. The signal and the counter are still never written (0
-   where 1 is expected, in device or in host memory), so the cases fail until
-   that is understood: it may be the packet or the emulator's handling of its
-   signal. A plain copy followed by a signal works, which `put-then-signal`
-   shows.
+5. **The signal fused into a copy on gfx1250 is never applied.** `putSignal`,
+   `putCounter` and `putSignalCounter` emit one `COPY_LINEAR_WAIT_SIGNAL_MI4`
+   packet: the header, the copy and the signal, 12 dwords. This rocjitsu makes
+   the copy, and the data is right, but the signal or the counter stays 0 where
+   1 is expected, in device or in host memory. 31 cases, in the file as `fail`
+   lines, so they run and a rocjitsu that applies the signal (rocm-systems
+   #18641) shows as passes. A plain copy followed by a signal works, which
+   `put-then-signal` shows, and `sdma/reserve/*` checks the packet a kernel
+   places without an engine. Before the packet was compacted it was 19 dwords
+   with a zero wait block, which the engine read as a copy from address 0: a
+   page fault, and signal 11.
 
 ## How the micro VM is put together
 

@@ -36,16 +36,15 @@ vm hang doorbell/rejected/between-registers rocjitsu: unaligned store to a BAR n
 vm hang sdma/kernel-doorbell/* rocjitsu: a kernel's store to its own GPU's doorbell never retires
 
 # On gfx1250 a kernel that puts a copy with a signal or a counter (putSignal,
-# putCounter, putSignalCounter) emits one COPY_LINEAR_WAIT_SIGNAL_MI4 packet of
-# 19 dwords, whose unused wait block is zero. The engine takes that block for a
-# copy of no bytes from address 0 to address 0: amdgpu logs a "no-retry page
-# fault ... in page starting at address 0x0" and the process is killed with
-# signal 11. #238 compacts the packet. With it the copy is made and the page
-# fault is gone, but the signal and the counter are never written (0 where 1
-# is expected, with them in device or host memory), so these cases still fail
-# and the lines are for the failure that remains. The same packets in a plain
-# copy followed by a signal (sdma/dev/put-then-signal/*) work.
-vm hang sdma/dev/put-signal/* sdma: fused copy-and-signal packet faults the engine at address 0 (#238)
-vm hang sdma/dev/put-counter/* sdma: fused copy-and-counter packet faults the engine at address 0 (#238)
-vm hang sdma/dev/put-signal-counter/* sdma: fused copy, signal and counter packet faults the engine at address 0 (#238)
+# putCounter, putSignalCounter) emits one COPY_LINEAR_WAIT_SIGNAL_MI4 packet:
+# the header, the copy and the signal. This rocjitsu (rocjitsu.c1beef0) makes
+# the copy and never applies the packet's signal, so the signal or the counter
+# stays 0 where 1 is expected, with them in device or host memory. The cases
+# run, so that a rocjitsu that applies the signal (rocm-systems #18641) shows
+# as a pass and these lines can go. The same work as a plain copy followed by
+# a signal (sdma/dev/put-then-signal/*) passes, and sdma/reserve/* checks the
+# packet a kernel places without an engine.
+vm fail sdma/dev/put-signal/* rocjitsu: the signal fused into a copy is never applied
+vm fail sdma/dev/put-counter/* rocjitsu: the signal fused into a copy is never applied
+vm fail sdma/dev/put-signal-counter/* rocjitsu: the signal fused into a copy is never applied
 

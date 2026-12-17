@@ -172,9 +172,9 @@ int test_plain_copy_is_seven_dwords() {
   return 0;
 }
 
-// put_signal_counter_impl reserves ring space with CopyWaitSignalMI4Dwords for
-// a copy with a signal and no wait; the packet the builder makes for that call
-// must be exactly that long.
+// put_signal_counter_impl reserves the DWORDs the compaction returns for the
+// packet it builds: a copy with a signal and no wait, or, when the signal
+// address is null, a copy alone.
 int test_fused_put_size() {
   const auto pkt = CreateCopyWaitSignalPacketMI4(ptr(kSrc), ptr(kDst), 4096,
                                                  ptr64(kSignal), 1, false,
@@ -182,6 +182,11 @@ int test_fused_put_size() {
   uint32_t stream[19];
   ASSERT_EQ(CompactCopyWaitSignalMI4(pkt, stream),
             CopyWaitSignalMI4Dwords(false, true));
+  const auto no_signal = CreateCopyWaitSignalPacketMI4(ptr(kSrc), ptr(kDst),
+                                                       4096, nullptr, 1, false,
+                                                       nullptr, 0, 0);
+  ASSERT_EQ(CompactCopyWaitSignalMI4(no_signal, stream),
+            CopyWaitSignalMI4Dwords(false, false));
   return 0;
 }
 
