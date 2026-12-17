@@ -41,6 +41,7 @@ build_xio_tester
 banner "Building sdma-ep unit tests and integration examples"
 cmake --build "${BUILD_DIR}" \
     --target test-sdma-config test-sdma-packet-layout \
+    test-sdma-oss7-fused-copy \
     --parallel "$(( $(nproc) > 2 ? 2 : $(nproc) ))"
 
 load_kernel_module
@@ -56,7 +57,8 @@ gpu_bringup
 banner "Running sdma-ep unit tests"
 cd "${BUILD_DIR}"
 
-# Unit tests (test-sdma-config, test-sdma-packet-layout) run on CPU
+# Unit tests (test-sdma-config, test-sdma-packet-layout,
+# test-sdma-oss7-fused-copy) run on CPU
 # and cover packet builder correctness without hardware.
 # Wrap with a wall-clock timeout: xio-tester can block in KFD/HSA
 # syscalls that ignore SIGTERM.

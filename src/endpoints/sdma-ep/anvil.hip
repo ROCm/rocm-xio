@@ -413,87 +413,93 @@ xio::sdma_ep::SdmaQueueHostHandle SdmaQueue::hostHandle() {
   return xio::sdma_ep::SdmaQueueHostHandle(this);
 }
 
+namespace {
+
+// Copy a packet out of the walker's DWORDs into its struct and print it.
+template <typename Pkt>
+void printRingPacket(std::ostream& os, const uint32_t* dw) {
+  Pkt pkt;
+  std::memcpy(&pkt, dw, sizeof(pkt));
+  os << pkt;
+}
+
+} // namespace
+
 void SdmaQueue::dump(std::ofstream& logFile) {
-  logFile << "Queue "
-          //  << " -> " << remoteDeviceId_ << ": "
-          << "wptr: " << *deviceHandle_->wptr << ", "
-          << "rptr: " << *deviceHandle_->rptr << ", "
-          << "doorbell: " << *deviceHandle_->doorbell << ", "
-          << "Queue cmd buffer address: " << deviceHandle_->queueBuf << ", "
-          << "committedWptr: " << *deviceHandle_->committedWptr << ", "
-          << "pendingWptr: " << *deviceHandle_->cachedWptr << ", " << std::endl;
+  using xio::sdma_ep::SdmaRingPacket;
+  using xio::sdma_ep::SdmaRingPacketKind;
 
-  size_t dw_enqueued = std::min(*deviceHandle_->wptr,
-                                (uint64_t)xio::sdma_ep::SDMA_QUEUE_SIZE) /
-                       sizeof(uint32_t);
-  size_t it = 0;
-  uint32_t* dwPtr = deviceHandle_->queueBuf;
-  uint64_t wrapped_rptr = *deviceHandle_->rptr % xio::sdma_ep::SDMA_QUEUE_SIZE;
-  uint64_t wrapped_wptr = *deviceHandle_->wptr % xio::sdma_ep::SDMA_QUEUE_SIZE;
+  // Snapshot the pointers once; the engine and producers may still move them.
+  const uint64_t wptr = *deviceHandle_->wptr;
+  const uint64_t rptr = *deviceHandle_->rptr;
+  const uint64_t committedWptr = *deviceHandle_->committedWptr;
+  const uint64_t cachedWptr = *deviceHandle_->cachedWptr;
 
-  logFile << "valid dw: " << dw_enqueued << "\nwrapped rptr : " << wrapped_rptr
-          << " dw rptr: " << wrapped_rptr / sizeof(uint32_t)
-          << "\nwrapper wptr " << wrapped_wptr
-          << " dw wptr: " << wrapped_wptr / sizeof(uint32_t) << std::endl;
-  while (it < dw_enqueued) {
-    logFile << "[" << it << "] ";
-    uint32_t opcode = *dwPtr & 0xFF;
-    [[maybe_unused]] uint32_t subop = (*dwPtr >> 8) & 0xFF;
-    if (opcode == SDMA_OP_COPY) {
-#if XIO_SDMA_OSS7
-      if (subop == SDMA_SUBOP_COPY_LINEAR_PHY_MI4) {
-        auto* ptr = reinterpret_cast<SDMA_PKT_COPY_LINEAR_PHY_MI4*>(dwPtr);
-        logFile << *ptr;
-        constexpr size_t dw = sizeof(SDMA_PKT_COPY_LINEAR_PHY_MI4) /
-                              sizeof(uint32_t);
-        it += dw;
-        dwPtr += dw;
-      } else if (subop == SDMA_SUBOP_COPY_LINEAR_WAIT_SIGNAL_MI4) {
-        auto* ptr = reinterpret_cast<SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4*>(
-          dwPtr);
-        logFile << *ptr;
-        constexpr size_t dw = sizeof(SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4) /
-                              sizeof(uint32_t);
-        it += dw;
-        dwPtr += dw;
-      } else
-#endif /* XIO_SDMA_OSS7 */
-      {
-        auto* ptr = reinterpret_cast<SDMA_PKT_COPY_LINEAR*>(dwPtr);
-        logFile << *ptr;
-        size_t dw = sizeof(SDMA_PKT_COPY_LINEAR) / sizeof(uint32_t);
-        it += dw;
-        dwPtr += dw;
-      }
-    } else if (opcode == SDMA_OP_ATOMIC) {
-      auto* ptr = reinterpret_cast<SDMA_PKT_ATOMIC*>(dwPtr);
-      logFile << *ptr;
-      size_t dw = sizeof(SDMA_PKT_ATOMIC) / sizeof(uint32_t);
-      it += dw;
-      dwPtr += dw;
-#if XIO_SDMA_OSS7
-    } else if (opcode == SDMA_OP_FENCE && subop == SDMA_SUBOP_FENCE_MI4) {
-      auto* ptr = reinterpret_cast<SDMA_PKT_FENCE_MI4*>(dwPtr);
-      logFile << *ptr;
-      constexpr size_t dw = sizeof(SDMA_PKT_FENCE_MI4) / sizeof(uint32_t);
-      it += dw;
-      dwPtr += dw;
-#endif /* XIO_SDMA_OSS7 */
-    } else {
-      logFile << *dwPtr << std::endl;
-      dwPtr++;
-      it++;
-    }
-    logFile << std::endl;
+  auto logPointers = [&] {
+    logFile << "Queue "
+            << "wptr: " << wptr << ", "
+            << "rptr: " << rptr << ", "
+            << "doorbell: " << *deviceHandle_->doorbell << ", "
+            << "Queue cmd buffer address: " << deviceHandle_->queueBuf << ", "
+            << "committedWptr: " << committedWptr << ", "
+            << "pendingWptr: " << cachedWptr << ", " << std::endl;
+  };
+  logPointers();
+
+  // Decode the packets the engine has not consumed yet, [rptr, wptr). Both
+  // are packet boundaries, unlike ring offset 0 once packets may wrap. The
+  // walk reads the ring modulo its size, so a packet may straddle the end.
+  constexpr uint64_t ringDwords = xio::sdma_ep::SDMA_QUEUE_SIZE /
+                                  sizeof(uint32_t);
+  const uint64_t beginDw = rptr / sizeof(uint32_t);
+  const uint64_t endDw = wptr / sizeof(uint32_t);
+  logFile << "pending dw: " << (wptr >= rptr ? endDw - beginDw : 0)
+          << "\nring rptr dw: " << beginDw % ringDwords
+          << "\nring wptr dw: " << endDw % ringDwords << std::endl;
+  if (wptr < rptr || endDw - beginDw > ringDwords) {
+    logFile << "rptr and wptr are inconsistent; not decoding the ring"
+            << std::endl;
+    logPointers();
+    return;
   }
-  logFile << "Queue "
-          //  << " -> " << remoteDeviceId_ << ": "
-          << "wptr: " << *deviceHandle_->wptr << ", "
-          << "rptr: " << *deviceHandle_->rptr << ", "
-          << "doorbell: " << *deviceHandle_->doorbell << ", "
-          << "Queue cmd buffer address: " << deviceHandle_->queueBuf << ", "
-          << "committedWptr: " << *deviceHandle_->committedWptr << ", "
-          << "pendingWptr: " << *deviceHandle_->cachedWptr << ", " << std::endl;
+
+  xio::sdma_ep::ForEachSdmaRingPacket(
+    deviceHandle_->queueBuf, ringDwords, beginDw, endDw,
+    [&](uint64_t at, const uint32_t* dw, const SdmaRingPacket& pkt) {
+      logFile << "[" << at % ringDwords << "] ";
+      if (pkt.dwords == 0) {
+        logFile << "packet cut off by wptr, header 0x" << std::hex << dw[0]
+                << std::dec << std::endl;
+        return;
+      }
+      switch (pkt.kind) {
+        case SdmaRingPacketKind::CopyLinear:
+          printRingPacket<SDMA_PKT_COPY_LINEAR>(logFile, dw);
+          break;
+        case SdmaRingPacketKind::Atomic:
+          printRingPacket<SDMA_PKT_ATOMIC>(logFile, dw);
+          break;
+#if XIO_SDMA_OSS7
+        case SdmaRingPacketKind::CopyLinearPhyMI4:
+          printRingPacket<SDMA_PKT_COPY_LINEAR_PHY_MI4>(logFile, dw);
+          break;
+        case SdmaRingPacketKind::CopyWaitSignalMI4: {
+          SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 full;
+          xio::sdma_ep::ExpandCopyWaitSignalMI4(dw, pkt.dwords, full);
+          logFile << full;
+          break;
+        }
+        case SdmaRingPacketKind::FenceMI4:
+          printRingPacket<SDMA_PKT_FENCE_MI4>(logFile, dw);
+          break;
+#endif /* XIO_SDMA_OSS7 */
+        default:
+          logFile << dw[0] << std::endl;
+          break;
+      }
+      logFile << std::endl;
+    });
+  logPointers();
 }
 
 AnvilLib::~AnvilLib() {
