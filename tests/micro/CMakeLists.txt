@@ -138,6 +138,8 @@ xio_micro_set(local doorbell-keyed-ring3 xmt-doorbell
 # The NVMe kernel with a CPU thread as the drive.
 xio_micro_set(local nvme-sim xmt-nvme "nvme-sim/*")
 xio_micro_set(local twogpu xmt-twogpu "twogpu/*")
+# The SDMA producers on a ring in plain device memory, with no engine.
+xio_micro_set(local sdma-reserve xmt-sdma "sdma/reserve/*")
 
 # ---- vm tier: a VM for each binary -----------------------------------
 # A set smaller than a binary would cost a VM boot, 7 to 12 s, each.

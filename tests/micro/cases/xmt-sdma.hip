@@ -13,6 +13,9 @@
  *                    submitPacket) and the host rings the doorbell
  *   kernel-doorbell  a GPU kernel rings the doorbell itself, which is how
  *                    sdma-ep is used; see below
+ *   reserve          a GPU kernel puts packets on a ring with no engine
+ *                    behind it, and the host reads back what was reserved,
+ *                    committed and placed
  *
  * A kernel's store to the doorbell of its own GPU never retires on the
  * emulated GPU: the kernel hangs in that store, after the packets are on the
@@ -23,7 +26,8 @@
  * from the host once the kernel is done: all of a submission but that store.
  *
  * A queue is made through KFD, so these cases need a VM (kKfd) and the local
- * tier skips them. The sources of sdma-ep are compiled into this binary; see
+ * tier skips them, all but the reserve cases, whose ring is plain device
+ * memory. The sources of sdma-ep are compiled into this binary; see
  * BUILD_SCRIPT in xio-micro.
  */
 
@@ -546,6 +550,110 @@ __global__ void kernel_doorbell_kernel(SdmaQueueHandle* handle, uint8_t* dst,
   marks[2] = 1;
 }
 
+/** A ring and the words of a queue in device memory, with no engine behind
+ *  them: what a producer left there can be read back. */
+struct FakeQueue {
+  uint32_t ring[128];
+  uint64_t rptr, wptr, doorbell, reserved, committed;
+};
+
+/** DWORDs of a plain copy and of an atomic, and of the copy with a signal
+ *  fused into it where the build has that packet. */
+constexpr uint32_t kCopyDw = sizeof(SDMA_PKT_COPY_LINEAR) / sizeof(uint32_t);
+constexpr uint32_t kAtomicDw = sizeof(SDMA_PKT_ATOMIC) / sizeof(uint32_t);
+#if XIO_SDMA_OSS7
+constexpr uint32_t kFusedDw = kCopyDw + 5;
+#endif
+
+/** The DWORDs one op puts on the ring. A fused copy whose signal address is
+ *  null has no signal section. */
+uint32_t op_dwords(int op, bool null_signal) {
+#if XIO_SDMA_OSS7
+  const uint32_t copy_and_one = null_signal ? kCopyDw : kFusedDw;
+#else
+  (void)null_signal;
+  const uint32_t copy_and_one = kCopyDw + kAtomicDw;
+#endif
+  switch (op) {
+    case -1:
+      return kCopyDw;
+    case kPutSignal:
+    case kPutCounter:
+      return copy_and_one;
+    case kPutSigCounter:
+      return copy_and_one + kAtomicDw;
+    case kSignalOnly:
+      return kAtomicDw;
+    default:
+      return 2 * kAtomicDw;
+  }
+}
+
+/** A lone producer puts `count` ops on a ring nothing reads. The space it
+ *  reserved, what it committed, the write pointer and the doorbell value must
+ *  all be the bytes it placed: a producer that reserves more than it places
+ *  leaves the next one waiting for the commit word for ever. */
+void add_reserve(int op, uint32_t count, bool null_signal = false) {
+  xmt::add(xmt::fmt("sdma/reserve/%s%s/x%u", op == -1 ? "put" : op_name(op),
+                    null_signal ? "-null" : "", count),
+           xmt::kGpu, [=](xmt::Ctx& ctx) {
+             const size_t size = 4096;
+             DevAlloc fq(sizeof(FakeQueue), XIO_DEVICE_MEM_HIP);
+             DevAlloc handle(sizeof(SdmaQueueHandle), XIO_DEVICE_MEM_HIP);
+             DevAlloc bufs((1 + count) * size + 2 * sizeof(uint64_t),
+                           XIO_DEVICE_MEM_HIP);
+             XMT_REQUIRE(ctx, fq.ok() && handle.ok() && bufs.ok());
+             XMT_HIP(ctx, hipMemset(fq.ptr, 0, sizeof(FakeQueue)));
+             FakeQueue* q = (FakeQueue*)fq.ptr;
+             SdmaQueueHandle h = {};
+             h.queueBuf = q->ring;
+             h.rptr = &q->rptr;
+             h.wptr = &q->wptr;
+             h.doorbell = &q->doorbell;
+             h.cachedWptr = &q->reserved;
+             h.committedWptr = &q->committed;
+             XMT_HIP(ctx, hipMemcpy(handle.ptr, &h, sizeof(h),
+                                    hipMemcpyHostToDevice));
+             uint8_t* src = (uint8_t*)bufs.ptr;
+             uint8_t* dst = src + size;
+             uint64_t* signal = (uint64_t*)(dst + count * size);
+             uint64_t* counter = signal + 1;
+             if (null_signal)
+               signal = counter = nullptr;
+
+             hipLaunchKernelGGL(submit_kernel, dim3(1), dim3(wave_size()), 0, 0,
+                                (SdmaQueueHandle*)handle.ptr, op, dst, src,
+                                size, signal, counter, count);
+             XMT_HIP(ctx, hipDeviceSynchronize());
+
+             FakeQueue got = {};
+             XMT_HIP(ctx, hipMemcpy(&got, fq.ptr, sizeof(got),
+                                    hipMemcpyDeviceToHost));
+             const uint32_t dwords = op_dwords(op, null_signal);
+             const uint64_t bytes = (uint64_t)count * dwords * sizeof(uint32_t);
+             XMT_REQUIRE(ctx, bytes <= sizeof(got.ring));
+             XMT_CHECK_EQ(ctx, got.reserved, bytes);
+             XMT_CHECK_EQ(ctx, got.committed, bytes);
+             XMT_CHECK_EQ(ctx, got.wptr, bytes);
+             XMT_CHECK_EQ(ctx, got.doorbell, bytes);
+             /* Each op starts where the one before it ended. */
+             for (uint32_t i = 0; i < count; i++) {
+               const uint32_t* pkt = got.ring + i * dwords;
+               const uint32_t opcode = pkt[0] & 0xff;
+               if (!copies(op) && op != -1) {
+                 XMT_CHECK_EQ(ctx, opcode, (uint32_t)SDMA_OP_ATOMIC);
+                 continue;
+               }
+               XMT_CHECK_EQ(ctx, opcode, (uint32_t)SDMA_OP_COPY);
+#if XIO_SDMA_OSS7
+               /* The fused copy says in its header that a signal follows. */
+               const bool fused = op != -1 && !null_signal;
+               XMT_CHECK_EQ(ctx, pkt[0] >> 30, fused ? 2u : 0u);
+#endif
+             }
+           });
+}
+
 } // namespace
 
 XMT_REGISTER(sdma) {
@@ -620,6 +728,19 @@ XMT_REGISTER(sdma) {
   for (uint64_t gap : {4ull, 28ull, 100ull, 200ull})
     add_dev_wrap(gap, 64, 8);
   add_dev_wrap(100, 4096, 4);
+
+  /* What a producer reserves is what it places, for each op and for a run
+   * of them. */
+  for (int op : {-1, (int)kPutSignal, (int)kPutCounter, (int)kPutSigCounter,
+                 (int)kSignalOnly, (int)kSigCounterOnly}) {
+    add_reserve(op, 1);
+    add_reserve(op, 3);
+  }
+#if XIO_SDMA_OSS7
+  add_reserve(kPutSignal, 1, true);
+  add_reserve(kPutSignal, 3, true);
+  add_reserve(kPutCounter, 3, true);
+#endif
 
   /* The kernel rings the doorbell itself: it hangs. */
   xmt::add("sdma/kernel-doorbell/put-signal/s4096", kNeeds, [](xmt::Ctx& ctx) {
