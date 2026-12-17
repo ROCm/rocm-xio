@@ -174,7 +174,7 @@ __device__ __forceinline__ SDMA_PKT_FENCE CreateFencePacket(uint64_t* address,
  * @param waitMask    Mask applied before comparing to waitRef.
  * @return Populated SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4.
  */
-__device__ __forceinline__ SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4
+__host__ __device__ __forceinline__ SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4
 CreateCopyWaitSignalPacketMI4(void* srcBuf, void* dstBuf,
                               long long int packetSize, uint64_t* signalAddr,
                               uint64_t signalData, bool enableWait,
@@ -228,31 +228,58 @@ CreateCopyWaitSignalPacketMI4(void* srcBuf, void* dstBuf,
   return pkt;
 }
 
-// Sections of the COPY_LINEAR_WAIT_SIGNAL_MI4 stream, in DWORDs. The fixed
-// 19-DWORD struct holds them at DW1-7 (wait), DW8-13 (copy) and DW14-18
-// (signal).
-constexpr uint32_t COPY_WAIT_SIGNAL_MI4_WAIT_FIRST = 1;
-constexpr uint32_t COPY_WAIT_SIGNAL_MI4_COPY_FIRST = 8;
-constexpr uint32_t COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST = 14;
-constexpr uint32_t COPY_WAIT_SIGNAL_MI4_END = 19;
+// Sections of the COPY_LINEAR_WAIT_SIGNAL_MI4 stream, as [first, end) DWORD
+// ranges of the fixed 19-DWORD struct. The header is always sent, the wait
+// and signal sections only when the header's wait and signal bits are set.
+constexpr uint32_t COPY_WAIT_SIGNAL_MI4_DWORDS = 19;
+static_assert(sizeof(SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4) ==
+                COPY_WAIT_SIGNAL_MI4_DWORDS * sizeof(uint32_t),
+              "COPY_LINEAR_WAIT_SIGNAL_MI4 must be 19 DWORDs");
+
+struct CopyWaitSignalMI4Section {
+  uint32_t first; /**< First DWORD of the section in the 19-DWORD struct. */
+  uint32_t end;   /**< One past its last DWORD. */
+};
+
+constexpr CopyWaitSignalMI4Section COPY_WAIT_SIGNAL_MI4_HEADER = {0, 1};
+constexpr CopyWaitSignalMI4Section COPY_WAIT_SIGNAL_MI4_WAIT = {1, 8};
+constexpr CopyWaitSignalMI4Section COPY_WAIT_SIGNAL_MI4_COPY = {8, 14};
+constexpr CopyWaitSignalMI4Section COPY_WAIT_SIGNAL_MI4_SIGNAL = {14, 19};
+
+/**
+ * @brief Call |fn| on each section a packet with these header bits sends, in
+ *        stream order: header, wait (if set), copy, signal (if set).
+ *
+ * The one place that says which sections make up the stream, so the length,
+ * Compact and Expand cannot disagree about it.
+ */
+template <typename Fn>
+__host__ __device__ constexpr void ForEachCopyWaitSignalMI4Section(bool wait,
+                                                                   bool signal,
+                                                                   Fn&& fn) {
+  fn(COPY_WAIT_SIGNAL_MI4_HEADER);
+  if (wait)
+    fn(COPY_WAIT_SIGNAL_MI4_WAIT);
+  fn(COPY_WAIT_SIGNAL_MI4_COPY);
+  if (signal)
+    fn(COPY_WAIT_SIGNAL_MI4_SIGNAL);
+}
 
 /**
  * @brief Length in DWORDs of a packed COPY_LINEAR_WAIT_SIGNAL_MI4.
  *
  * The header, the copy, and the wait and signal sections when announced:
- * 7, 12, 14 or 19. CompactCopyWaitSignalMI4 and ExpandCopyWaitSignalMI4 follow
- * this, and callers that reserve ring space for a fixed combination should use
- * it too.
+ * 7, 12, 14 or 19. Callers that reserve ring space for a fixed combination
+ * should use it.
  */
 __host__ __device__ constexpr uint32_t CopyWaitSignalMI4Dwords(bool wait,
                                                                bool signal) {
-  return 1 +
-         (wait
-            ? COPY_WAIT_SIGNAL_MI4_COPY_FIRST - COPY_WAIT_SIGNAL_MI4_WAIT_FIRST
-            : 0) +
-         (COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST - COPY_WAIT_SIGNAL_MI4_COPY_FIRST) +
-         (signal ? COPY_WAIT_SIGNAL_MI4_END - COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST
-                 : 0);
+  uint32_t n = 0;
+  ForEachCopyWaitSignalMI4Section(wait, signal,
+                                  [&n](const CopyWaitSignalMI4Section& sec) {
+                                    n += sec.end - sec.first;
+                                  });
+  return n;
 }
 
 /**
@@ -273,34 +300,27 @@ __host__ __device__ __forceinline__ bool IsFusedCopyWaitSignalMI4(
  * @brief Pack a COPY_LINEAR_WAIT_SIGNAL_MI4 into the stream the engine reads.
  *
  * The engine takes the header's wait and signal bits as the sections that
- * follow: the 7-DWORD wait block (DW1-7) only when wait is set, the 6-DWORD
- * copy (DW8-13) always, the 5-DWORD signal block (DW14-18) only when signal is
- * set. Sending the full 19 DWORDs with an unused wait block in the middle makes
- * the engine read that block as the copy. The fixed 19-DWORD struct is only the
- * layout the builder fills in.
+ * follow (see ForEachCopyWaitSignalMI4Section). Sending the full 19 DWORDs
+ * with an unused wait block in the middle makes the engine read that block as
+ * the copy. The fixed 19-DWORD struct is only the layout the builder fills in.
  *
  * @param pkt Packet filled in by CreateCopyWaitSignalPacketMI4.
  * @param out Receives the packed DWORDs.
  * @return Number of DWORDs written to |out|, as CopyWaitSignalMI4Dwords.
  */
-__host__ __device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
-  const SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt, uint32_t (&out)[19]) {
-  const uint32_t* dw = reinterpret_cast<const uint32_t*>(&pkt);
+__host__ __device__ __forceinline__ uint32_t
+CompactCopyWaitSignalMI4(const SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt,
+                         uint32_t (&out)[COPY_WAIT_SIGNAL_MI4_DWORDS]) {
+  uint32_t dw[COPY_WAIT_SIGNAL_MI4_DWORDS];
+  __builtin_memcpy(dw, &pkt, sizeof(dw));
   uint32_t n = 0;
-  out[n++] = dw[0];
-  if (pkt.HEADER_UNION.wait) {
-    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_WAIT_FIRST;
-         i < COPY_WAIT_SIGNAL_MI4_COPY_FIRST; ++i)
-      out[n++] = dw[i];
-  }
-  for (uint32_t i = COPY_WAIT_SIGNAL_MI4_COPY_FIRST;
-       i < COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST; ++i)
-    out[n++] = dw[i];
-  if (pkt.HEADER_UNION.signal) {
-    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST;
-         i < COPY_WAIT_SIGNAL_MI4_END; ++i)
-      out[n++] = dw[i];
-  }
+  ForEachCopyWaitSignalMI4Section(pkt.HEADER_UNION.wait,
+                                  pkt.HEADER_UNION.signal,
+                                  [&](const CopyWaitSignalMI4Section& sec) {
+                                    for (uint32_t i = sec.first; i < sec.end;
+                                         ++i)
+                                      out[n++] = dw[i];
+                                  });
   return n;
 }
 
@@ -328,31 +348,141 @@ ExpandCopyWaitSignalMI4(const uint32_t* in, uint32_t availDwords,
   pkt = {};
   if (availDwords == 0)
     return 0;
-  uint32_t* dw = reinterpret_cast<uint32_t*>(&pkt);
-  dw[0] = in[0];
-  const uint32_t total = CopyWaitSignalMI4Dwords(pkt.HEADER_UNION.wait,
-                                                 pkt.HEADER_UNION.signal);
-  if (total > availDwords) {
-    pkt = {};
+  SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 header = {};
+  header.HEADER_UNION.DW_0_DATA = in[0];
+  const bool wait = header.HEADER_UNION.wait;
+  const bool signal = header.HEADER_UNION.signal;
+  if (CopyWaitSignalMI4Dwords(wait, signal) > availDwords)
     return 0;
-  }
-  uint32_t n = 1;
-  if (pkt.HEADER_UNION.wait) {
-    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_WAIT_FIRST;
-         i < COPY_WAIT_SIGNAL_MI4_COPY_FIRST; ++i)
-      dw[i] = in[n++];
-  }
-  for (uint32_t i = COPY_WAIT_SIGNAL_MI4_COPY_FIRST;
-       i < COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST; ++i)
-    dw[i] = in[n++];
-  if (pkt.HEADER_UNION.signal) {
-    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST;
-         i < COPY_WAIT_SIGNAL_MI4_END; ++i)
-      dw[i] = in[n++];
-  }
+  uint32_t dw[COPY_WAIT_SIGNAL_MI4_DWORDS] = {};
+  uint32_t n = 0;
+  ForEachCopyWaitSignalMI4Section(wait, signal,
+                                  [&](const CopyWaitSignalMI4Section& sec) {
+                                    for (uint32_t i = sec.first; i < sec.end;
+                                         ++i)
+                                      dw[i] = in[n++];
+                                  });
+  __builtin_memcpy(&pkt, dw, sizeof(dw));
   return n;
 }
 #endif // XIO_SDMA_OSS7
+
+/* ================================================================
+ * Host-Side Ring Walking (for dumps)
+ * ================================================================ */
+
+/** Packet kinds SdmaRingPacketAt recognizes. */
+enum class SdmaRingPacketKind {
+  Unknown,           /**< Not decoded; covers one DWORD (e.g. NOP padding). */
+  CopyLinear,        /**< Legacy SDMA_PKT_COPY_LINEAR. */
+  Atomic,            /**< SDMA_PKT_ATOMIC. */
+  CopyLinearPhyMI4,  /**< OSS7 SDMA_PKT_COPY_LINEAR_PHY_MI4. */
+  CopyWaitSignalMI4, /**< OSS7 fused copy, in its packed stream form. */
+  FenceMI4,          /**< OSS7 SDMA_PKT_FENCE_MI4. */
+};
+
+struct SdmaRingPacket {
+  SdmaRingPacketKind kind;
+  uint32_t dwords; /**< DWORDs it occupies, or 0 when cut off. */
+};
+
+template <typename Pkt>
+constexpr uint32_t SdmaPacketDwords() {
+  static_assert(sizeof(Pkt) % sizeof(uint32_t) == 0);
+  return sizeof(Pkt) / sizeof(uint32_t);
+}
+
+/** Longest packet SdmaRingPacketAt decodes, in DWORDs. */
+constexpr uint32_t SDMA_RING_MAX_PACKET_DWORDS =
+#if XIO_SDMA_OSS7
+  COPY_WAIT_SIGNAL_MI4_DWORDS;
+static_assert(SdmaPacketDwords<SDMA_PKT_COPY_LINEAR_PHY_MI4>() <=
+                SDMA_RING_MAX_PACKET_DWORDS &&
+              SdmaPacketDwords<SDMA_PKT_FENCE_MI4>() <=
+                SDMA_RING_MAX_PACKET_DWORDS);
+#else
+  SdmaPacketDwords<SDMA_PKT_ATOMIC>();
+#endif
+static_assert(SdmaPacketDwords<SDMA_PKT_COPY_LINEAR>() <=
+                SDMA_RING_MAX_PACKET_DWORDS &&
+              SdmaPacketDwords<SDMA_PKT_ATOMIC>() <=
+                SDMA_RING_MAX_PACKET_DWORDS);
+
+/**
+ * @brief Kind and length of the packet whose header is |dw[0]|.
+ *
+ * Sub-op 0 of COPY is the legacy COPY_LINEAR unless, on OSS7, its header
+ * announces a wait or signal section (IsFusedCopyWaitSignalMI4). Headers it
+ * does not decode count as one DWORD. dwords is 0 when the packet needs more
+ * than |availDwords|.
+ */
+__host__ inline SdmaRingPacket SdmaRingPacketAt(const uint32_t* dw,
+                                                uint32_t availDwords) {
+  if (availDwords == 0)
+    return {SdmaRingPacketKind::Unknown, 0};
+  const uint32_t opcode = dw[0] & 0xFF;
+  [[maybe_unused]] const uint32_t subop = (dw[0] >> 8) & 0xFF;
+  SdmaRingPacket pkt = {SdmaRingPacketKind::Unknown, 1};
+  if (opcode == SDMA_OP_COPY) {
+    pkt = {SdmaRingPacketKind::CopyLinear,
+           SdmaPacketDwords<SDMA_PKT_COPY_LINEAR>()};
+#if XIO_SDMA_OSS7
+    if (subop == SDMA_SUBOP_COPY_LINEAR_PHY_MI4) {
+      pkt = {SdmaRingPacketKind::CopyLinearPhyMI4,
+             SdmaPacketDwords<SDMA_PKT_COPY_LINEAR_PHY_MI4>()};
+    } else if (subop == SDMA_SUBOP_COPY_LINEAR_WAIT_SIGNAL_MI4 &&
+               IsFusedCopyWaitSignalMI4(dw[0])) {
+      SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 header = {};
+      header.HEADER_UNION.DW_0_DATA = dw[0];
+      pkt = {SdmaRingPacketKind::CopyWaitSignalMI4,
+             CopyWaitSignalMI4Dwords(header.HEADER_UNION.wait,
+                                     header.HEADER_UNION.signal)};
+    }
+#endif
+  } else if (opcode == SDMA_OP_ATOMIC) {
+    pkt = {SdmaRingPacketKind::Atomic, SdmaPacketDwords<SDMA_PKT_ATOMIC>()};
+#if XIO_SDMA_OSS7
+  } else if (opcode == SDMA_OP_FENCE && subop == SDMA_SUBOP_FENCE_MI4) {
+    pkt = {SdmaRingPacketKind::FenceMI4,
+           SdmaPacketDwords<SDMA_PKT_FENCE_MI4>()};
+#endif
+  }
+  if (pkt.dwords > availDwords)
+    pkt.dwords = 0;
+  return pkt;
+}
+
+/**
+ * @brief Walk the packets in ring DWORDs [beginDw, endDw).
+ *
+ * |beginDw| and |endDw| are absolute DWORD indices (byte pointers / 4), so the
+ * walk wraps at the end of the ring and a packet may straddle it. |beginDw|
+ * must be a packet boundary. Each packet is copied out contiguously and passed
+ * as visit(absoluteDw, dwords, packet); a packet cut off by |endDw| is passed
+ * with packet.dwords == 0 and ends the walk.
+ *
+ * @param ring       Ring buffer base.
+ * @param ringDwords Ring size in DWORDs.
+ */
+template <typename Visitor>
+__host__ void ForEachSdmaRingPacket(const uint32_t* ring, uint64_t ringDwords,
+                                    uint64_t beginDw, uint64_t endDw,
+                                    Visitor&& visit) {
+  uint32_t buf[SDMA_RING_MAX_PACKET_DWORDS];
+  for (uint64_t at = beginDw; at < endDw;) {
+    const uint64_t left = endDw - at;
+    const uint32_t avail = left < SDMA_RING_MAX_PACKET_DWORDS
+                             ? static_cast<uint32_t>(left)
+                             : SDMA_RING_MAX_PACKET_DWORDS;
+    for (uint32_t i = 0; i < avail; ++i)
+      buf[i] = ring[(at + i) % ringDwords];
+    const SdmaRingPacket pkt = SdmaRingPacketAt(buf, avail);
+    visit(at, static_cast<const uint32_t*>(buf), pkt);
+    if (pkt.dwords == 0)
+      break;
+    at += pkt.dwords;
+  }
+}
 
 /* ================================================================
  * Device-Side Poll Helpers
@@ -776,13 +906,13 @@ __device__ __forceinline__ void put_signal_counter_impl(
     constexpr size_t space_required = fused_bytes +
                                       ((both) ? sizeof(SDMA_PKT_ATOMIC) : 0);
     uint64_t offset = 0;
-    auto base = handle.ReserveQueueSpace(space_required, offset);
+    auto base = handle.ReserveQueueSpace(space_required, offset, state);
     uint64_t pendingWptr = base;
 
     uint64_t* fused_addr = SIGNAL_EN ? signal : counter;
     auto ws_pkt = CreateCopyWaitSignalPacketMI4(src, dst, size, fused_addr, 1,
                                                 false, nullptr, 0, 0);
-    uint32_t fused_dwords[19];
+    uint32_t fused_dwords[COPY_WAIT_SIGNAL_MI4_DWORDS];
     const uint32_t num_fused = CompactCopyWaitSignalMI4(ws_pkt, fused_dwords);
     // The ring slot was reserved for fused_bytes. A shorter or longer packet
     // (a null signal address clears the signal bit) would leave committedWptr

@@ -294,6 +294,11 @@ emits. `SdmaQueue::dump()` treats a sub-op 0 header as a fused packet
 only when its `wait` or `signal` bit (bits 30 and 31, reserved in the
 legacy header) is set; otherwise it is a plain 7-DWORD copy.
 
+`SdmaQueue::dump()` decodes the packets the engine has not consumed
+yet, from `rptr` to `wptr`, with `ForEachSdmaRingPacket` in
+`sdma_device.hpp`. It reads the ring modulo its size, so a packet may
+straddle the end of the ring, and stops at a packet cut off by `wptr`.
+
 ### Cache and Scope Fields
 
 OSS7.0 packets expose additional cache-control fields not
