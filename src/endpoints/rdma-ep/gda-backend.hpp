@@ -212,6 +212,8 @@ public:
 
 private:
   /** @cond INTERNAL */
+  friend struct BackendTestAccess;
+
   BackendConfig config_;
   Provider provider_{Provider::UNKNOWN};
 

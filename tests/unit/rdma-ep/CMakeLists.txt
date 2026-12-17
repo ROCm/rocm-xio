@@ -59,6 +59,16 @@ xio_add_test(
     ${CMAKE_SOURCE_DIR}/src/endpoints/rdma-ep/bnxt
 )
 
+# The initial PSN of a QP: ROCXIO_LOCAL_PSN is sent from and advertised, the
+# peer's is expected, with modify_qp replaced by a fake (CPU-only)
+xio_add_test(
+  NAME test-rdma-psn
+  SOURCE test-rdma-psn.hip
+  LABELS unit rdma
+  TIMEOUT 30
+  INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/rdma-ep
+)
+
 # DMA-BUF verdict helpers (CPU-only; src/common and tests/unit/common are
 # on the include path automatically via xio_add_test)
 xio_add_test(

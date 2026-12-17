@@ -23,6 +23,14 @@
 
 ### Changed
 
+- `rdma-ep`: the initial send PSN of a queue pair is configurable with
+  `ROCXIO_LOCAL_PSN` (default 0, as before). It is programmed as the send PSN,
+  advertised in the local connection information, and seeds the BNXT and ERNIC
+  send-PSN tracking and the mlx5 queue's send PSN; the peer's value is the
+  receive PSN, so the two sides may differ. Before, the send PSN was always 0 and a peer expecting
+  another PSN could not be connected to. The TCP connection information gains
+  a PSN field and grows from 36 to 40 bytes: both nodes of a two-node run must
+  use the same build.
 - `tools/vfu-doorbell`: the ringer's register map is version 2, and `vfu-ring`
   refuses a ringee or ringer whose map version is not the one it was built for.
 - `xio::XioComEnqueue` writes a queue entry with plain stores on the GPU, not
