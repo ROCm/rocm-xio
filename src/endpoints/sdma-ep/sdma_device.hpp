@@ -228,6 +228,47 @@ CreateCopyWaitSignalPacketMI4(void* srcBuf, void* dstBuf,
   return pkt;
 }
 
+// Sections of the COPY_LINEAR_WAIT_SIGNAL_MI4 stream, in DWORDs. The fixed
+// 19-DWORD struct holds them at DW1-7 (wait), DW8-13 (copy) and DW14-18
+// (signal).
+constexpr uint32_t COPY_WAIT_SIGNAL_MI4_WAIT_FIRST = 1;
+constexpr uint32_t COPY_WAIT_SIGNAL_MI4_COPY_FIRST = 8;
+constexpr uint32_t COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST = 14;
+constexpr uint32_t COPY_WAIT_SIGNAL_MI4_END = 19;
+
+/**
+ * @brief Length in DWORDs of a packed COPY_LINEAR_WAIT_SIGNAL_MI4.
+ *
+ * The header, the copy, and the wait and signal sections when announced:
+ * 7, 12, 14 or 19. CompactCopyWaitSignalMI4 and ExpandCopyWaitSignalMI4 follow
+ * this, and callers that reserve ring space for a fixed combination should use
+ * it too.
+ */
+__host__ __device__ constexpr uint32_t CopyWaitSignalMI4Dwords(bool wait,
+                                                               bool signal) {
+  return 1 +
+         (wait
+            ? COPY_WAIT_SIGNAL_MI4_COPY_FIRST - COPY_WAIT_SIGNAL_MI4_WAIT_FIRST
+            : 0) +
+         (COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST - COPY_WAIT_SIGNAL_MI4_COPY_FIRST) +
+         (signal ? COPY_WAIT_SIGNAL_MI4_END - COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST
+                 : 0);
+}
+
+/**
+ * @brief Whether a COPY_LINEAR header announces a wait or signal section.
+ *
+ * Sub-op 0 is shared with the legacy COPY_LINEAR, whose bits 30 and 31 are
+ * reserved and zero. A header with either bit set is a fused packet, as the
+ * engine reads it; with neither it is a plain 7-DWORD copy.
+ */
+__host__ __device__ __forceinline__ bool IsFusedCopyWaitSignalMI4(
+  uint32_t header) {
+  SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 pkt = {};
+  pkt.HEADER_UNION.DW_0_DATA = header;
+  return pkt.HEADER_UNION.wait || pkt.HEADER_UNION.signal;
+}
+
 /**
  * @brief Pack a COPY_LINEAR_WAIT_SIGNAL_MI4 into the stream the engine reads.
  *
@@ -240,7 +281,7 @@ CreateCopyWaitSignalPacketMI4(void* srcBuf, void* dstBuf,
  *
  * @param pkt Packet filled in by CreateCopyWaitSignalPacketMI4.
  * @param out Receives the packed DWORDs.
- * @return Number of DWORDs written to |out| (7, 12, 14 or 19).
+ * @return Number of DWORDs written to |out|, as CopyWaitSignalMI4Dwords.
  */
 __host__ __device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
   const SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt, uint32_t (&out)[19]) {
@@ -248,13 +289,16 @@ __host__ __device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
   uint32_t n = 0;
   out[n++] = dw[0];
   if (pkt.HEADER_UNION.wait) {
-    for (uint32_t i = 1; i <= 7; ++i)
+    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_WAIT_FIRST;
+         i < COPY_WAIT_SIGNAL_MI4_COPY_FIRST; ++i)
       out[n++] = dw[i];
   }
-  for (uint32_t i = 8; i <= 13; ++i)
+  for (uint32_t i = COPY_WAIT_SIGNAL_MI4_COPY_FIRST;
+       i < COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST; ++i)
     out[n++] = dw[i];
   if (pkt.HEADER_UNION.signal) {
-    for (uint32_t i = 14; i <= 18; ++i)
+    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST;
+         i < COPY_WAIT_SIGNAL_MI4_END; ++i)
       out[n++] = dw[i];
   }
   return n;
@@ -267,24 +311,43 @@ __host__ __device__ __forceinline__ uint32_t CompactCopyWaitSignalMI4(
  * sections its wait and signal bits announce. Absent sections are zero in
  * |pkt|. A plain copy (neither bit) is the 7-DWORD form.
  *
- * @param in  First DWORD of the packet.
- * @param pkt Receives the full 19-DWORD layout.
- * @return Number of DWORDs the packet occupies in the stream.
+ * Reads at most |availDwords| DWORDs from |in|. When the header announces more
+ * than that, nothing past |availDwords| is read and 0 is returned, so a packet
+ * cut off by the end of the data, or a corrupt header, cannot run the read off
+ * the buffer.
+ *
+ * @param in         First DWORD of the packet.
+ * @param availDwords DWORDs readable from |in|.
+ * @param pkt        Receives the full 19-DWORD layout.
+ * @return Number of DWORDs the packet occupies in the stream, or 0 when it does
+ *         not fit in |availDwords|.
  */
-__host__ __device__ __forceinline__ uint32_t ExpandCopyWaitSignalMI4(
-  const uint32_t* in, SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt) {
+__host__ __device__ __forceinline__ uint32_t
+ExpandCopyWaitSignalMI4(const uint32_t* in, uint32_t availDwords,
+                        SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4& pkt) {
   pkt = {};
+  if (availDwords == 0)
+    return 0;
   uint32_t* dw = reinterpret_cast<uint32_t*>(&pkt);
-  uint32_t n = 0;
-  dw[0] = in[n++];
+  dw[0] = in[0];
+  const uint32_t total = CopyWaitSignalMI4Dwords(pkt.HEADER_UNION.wait,
+                                                 pkt.HEADER_UNION.signal);
+  if (total > availDwords) {
+    pkt = {};
+    return 0;
+  }
+  uint32_t n = 1;
   if (pkt.HEADER_UNION.wait) {
-    for (uint32_t i = 1; i <= 7; ++i)
+    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_WAIT_FIRST;
+         i < COPY_WAIT_SIGNAL_MI4_COPY_FIRST; ++i)
       dw[i] = in[n++];
   }
-  for (uint32_t i = 8; i <= 13; ++i)
+  for (uint32_t i = COPY_WAIT_SIGNAL_MI4_COPY_FIRST;
+       i < COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST; ++i)
     dw[i] = in[n++];
   if (pkt.HEADER_UNION.signal) {
-    for (uint32_t i = 14; i <= 18; ++i)
+    for (uint32_t i = COPY_WAIT_SIGNAL_MI4_SIGNAL_FIRST;
+         i < COPY_WAIT_SIGNAL_MI4_END; ++i)
       dw[i] = in[n++];
   }
   return n;
@@ -706,8 +769,10 @@ __device__ __forceinline__ void put_signal_counter_impl(
    */
   if constexpr (PUT_EN && (SIGNAL_EN || COUNTER_EN)) {
     constexpr bool both = SIGNAL_EN && COUNTER_EN;
-    // Header, copy and signal: 12 DWORDs, no wait block.
-    constexpr size_t fused_bytes = (1 + 6 + 5) * sizeof(uint32_t);
+    // Header, copy and signal, no wait block.
+    constexpr uint32_t fused_dwords_expected = CopyWaitSignalMI4Dwords(false,
+                                                                       true);
+    constexpr size_t fused_bytes = fused_dwords_expected * sizeof(uint32_t);
     constexpr size_t space_required = fused_bytes +
                                       ((both) ? sizeof(SDMA_PKT_ATOMIC) : 0);
     uint64_t offset = 0;
@@ -719,6 +784,11 @@ __device__ __forceinline__ void put_signal_counter_impl(
                                                 false, nullptr, 0, 0);
     uint32_t fused_dwords[19];
     const uint32_t num_fused = CompactCopyWaitSignalMI4(ws_pkt, fused_dwords);
+    // The ring slot was reserved for fused_bytes. A shorter or longer packet
+    // (a null signal address clears the signal bit) would leave committedWptr
+    // behind the next producer's base, or overwrite its slot.
+    assert(num_fused == fused_dwords_expected &&
+           "put_signal_counter_impl: fused packet size differs from reserved");
     handle.placeDwords(fused_dwords, num_fused, pendingWptr, offset);
     offset = 0;
 

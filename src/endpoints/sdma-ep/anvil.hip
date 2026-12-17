@@ -448,11 +448,24 @@ void SdmaQueue::dump(std::ofstream& logFile) {
                               sizeof(uint32_t);
         it += dw;
         dwPtr += dw;
-      } else if (subop == SDMA_SUBOP_COPY_LINEAR_WAIT_SIGNAL_MI4) {
-        // Variable length: 7, 12, 14 or 19 DWORDs, from the header's wait and
-        // signal bits. A plain copy is the 7-DWORD form of this packet.
+      } else if (subop == SDMA_SUBOP_COPY_LINEAR_WAIT_SIGNAL_MI4 &&
+                 xio::sdma_ep::IsFusedCopyWaitSignalMI4(*dwPtr)) {
+        // Sub-op 0 is also the legacy COPY_LINEAR, which put() still emits on
+        // OSS7. Its header bits 30 and 31 are reserved and zero, while a fused
+        // packet announces its wait and signal sections there, so only a
+        // header with either set is decoded as one; the plain 7-DWORD copy
+        // below reads the same either way. Variable length: 12, 14 or 19
+        // DWORDs. Packets never wrap the ring (ReserveQueueSpace pads to the
+        // end first), so the only bound is the DWORDs enqueued.
         SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 pkt;
-        const uint32_t dw = xio::sdma_ep::ExpandCopyWaitSignalMI4(dwPtr, pkt);
+        const uint32_t dw = xio::sdma_ep::ExpandCopyWaitSignalMI4(
+          dwPtr, static_cast<uint32_t>(dw_enqueued - it), pkt);
+        if (dw == 0) {
+          logFile << "COPY_LINEAR_WAIT_SIGNAL_MI4 cut off by the end of the "
+                     "enqueued DWORDs, header 0x"
+                  << std::hex << *dwPtr << std::dec << std::endl;
+          break;
+        }
         logFile << pkt;
         it += dw;
         dwPtr += dw;

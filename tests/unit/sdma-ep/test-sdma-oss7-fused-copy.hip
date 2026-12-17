@@ -14,7 +14,9 @@
 #include "xio-test-assert.h"
 
 using xio::sdma_ep::CompactCopyWaitSignalMI4;
+using xio::sdma_ep::CopyWaitSignalMI4Dwords;
 using xio::sdma_ep::ExpandCopyWaitSignalMI4;
+using xio::sdma_ep::IsFusedCopyWaitSignalMI4;
 
 namespace {
 
@@ -84,7 +86,8 @@ int test_round_trip_lengths() {
     uint32_t stream[19];
     ASSERT_EQ(CompactCopyWaitSignalMI4(pkt, stream), c.dwords);
     SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 back;
-    ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, back), c.dwords);
+    ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, 19, back), c.dwords);
+    ASSERT_EQ(CopyWaitSignalMI4Dwords(c.wait, c.signal), c.dwords);
     ASSERT_TRUE(samePacket(pkt, back));
   }
   return 0;
@@ -116,11 +119,45 @@ int test_plain_copy_is_seven_dwords() {
   legacy.DST_ADDR_LO_UNION.dst_addr_31_0 = (uint32_t)kDst;
   SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 back;
   ASSERT_EQ(ExpandCopyWaitSignalMI4(reinterpret_cast<const uint32_t*>(&legacy),
-                                    back),
+                                    7, back),
             7u);
   ASSERT_EQ(back.COPY_COUNT_UNION.copy_count, 63u);
   ASSERT_EQ(back.SRC_ADDR_LO_UNION.src_addr_31_0, (uint32_t)kSrc);
   ASSERT_EQ(back.DST_ADDR_LO_UNION.dst_addr_31_0, (uint32_t)kDst);
+  return 0;
+}
+
+// put_signal_counter_impl reserves ring space with CopyWaitSignalMI4Dwords for
+// a copy with a signal and no wait; the packet it builds must be that long.
+int test_fused_put_size() {
+  constexpr uint32_t reserved = CopyWaitSignalMI4Dwords(false, true);
+  uint32_t stream[19];
+  ASSERT_EQ(CompactCopyWaitSignalMI4(makePacket(false, true), stream),
+            reserved);
+  return 0;
+}
+
+// A packet whose header announces more DWORDs than remain is not read past the
+// end, and a header with neither bit is not taken for a fused packet.
+int test_expand_is_bounded() {
+  uint32_t stream[19];
+  CompactCopyWaitSignalMI4(makePacket(true, true), stream);
+  SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 back;
+  ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, 18, back), 0u);
+  ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, 0, back), 0u);
+  ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, 19, back), 19u);
+
+  CompactCopyWaitSignalMI4(makePacket(false, true), stream);
+  ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, 11, back), 0u);
+  ASSERT_EQ(ExpandCopyWaitSignalMI4(stream, 12, back), 12u);
+
+  ASSERT_TRUE(IsFusedCopyWaitSignalMI4(stream[0]));
+  CompactCopyWaitSignalMI4(makePacket(false, false), stream);
+  ASSERT_TRUE(!IsFusedCopyWaitSignalMI4(stream[0]));
+  SDMA_PKT_COPY_LINEAR legacy = {};
+  legacy.HEADER_UNION.op = SDMA_OP_COPY;
+  legacy.HEADER_UNION.sub_op = SDMA_SUBOP_COPY_LINEAR;
+  ASSERT_TRUE(!IsFusedCopyWaitSignalMI4(legacy.HEADER_UNION.DW_0_DATA));
   return 0;
 }
 
@@ -129,6 +166,8 @@ int main() {
   failures += test_round_trip_lengths();
   failures += test_copy_signal_stream();
   failures += test_plain_copy_is_seven_dwords();
+  failures += test_fused_put_size();
+  failures += test_expand_is_bounded();
   if (failures == 0)
     std::printf("test-sdma-oss7-fused-copy: all tests passed\n");
   return failures == 0 ? 0 : 1;

@@ -16,9 +16,6 @@
  *                          CreateFencePacket,
  *                          CreateLargeSubWindowCopyPacket and the
  *                          MI4 variants gated on XIO_SDMA_OSS7.
- *   - Composite op:        put_signal_counter_impl with the OSS7
- *                          fast path retained for any callers that
- *                          still resolve the anvil:: overload.
  *
  * The earlier anvil:: device-side helpers (anvil::put,
  * anvil::put_signal, anvil::waitSignal, anvil::flush,
@@ -99,55 +96,6 @@ CreateCopyPacketMI4(void* srcBuf, void* dstBuf, long long int packetSize) {
   pkt.SRC_ADDR_HI_UNION.src_address_hi = (uint32_t)((uintptr_t)srcBuf >> 32);
   pkt.DST_ADDR_LO_UNION.dst_address_lo = (uint32_t)(uintptr_t)dstBuf;
   pkt.DST_ADDR_HI_UNION.dst_address_hi = (uint32_t)((uintptr_t)dstBuf >> 32);
-
-  return pkt;
-}
-
-__device__ __forceinline__ SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4
-CreateCopyWaitSignalPacketMI4(void* srcBuf, void* dstBuf,
-                              long long int packetSize, uint64_t* signalAddr,
-                              uint64_t signalData, bool enableWait,
-                              uint64_t* waitAddr, uint64_t waitRef,
-                              uint64_t waitMask) {
-  assert(packetSize > 0 &&
-         "CreateCopyWaitSignalPacketMI4: packetSize must be > 0");
-  assert(packetSize <= 0x40000000LL &&
-         "CreateCopyWaitSignalPacketMI4: packetSize exceeds 30-bit count");
-  SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4 pkt = {};
-
-  pkt.HEADER_UNION.op = SDMA_OP_COPY;
-  pkt.HEADER_UNION.subop = SDMA_SUBOP_COPY_LINEAR_WAIT_SIGNAL_MI4;
-  pkt.HEADER_UNION.signal = (signalAddr != nullptr) ? 1 : 0;
-  pkt.HEADER_UNION.wait = (enableWait && waitAddr != nullptr) ? 1 : 0;
-
-  if (enableWait && waitAddr != nullptr) {
-    pkt.WAIT_CTRL_UNION.wait_function = SDMA_WAIT_FUNC_GEQ_MI4;
-    pkt.WAIT_ADDR_LO_UNION.wait_addr_31_3 = (uint32_t)((uintptr_t)waitAddr >>
-                                                       3);
-    pkt.WAIT_ADDR_HI_UNION.wait_addr_63_32 = (uint32_t)((uintptr_t)waitAddr >>
-                                                        32);
-    pkt.WAIT_REF_LO_UNION.wait_reference_31_0 = (uint32_t)(waitRef);
-    pkt.WAIT_REF_HI_UNION.wait_reference_63_32 = (uint32_t)(waitRef >> 32);
-    pkt.WAIT_MASK_LO_UNION.wait_mask_31_0 = (uint32_t)(waitMask);
-    pkt.WAIT_MASK_HI_UNION.wait_mask_63_32 = (uint32_t)(waitMask >> 32);
-  }
-
-  pkt.COPY_COUNT_UNION.copy_count = (uint32_t)(packetSize - 1);
-
-  pkt.SRC_ADDR_LO_UNION.src_addr_31_0 = (uint32_t)(uintptr_t)srcBuf;
-  pkt.SRC_ADDR_HI_UNION.src_addr_63_32 = (uint32_t)((uintptr_t)srcBuf >> 32);
-  pkt.DST_ADDR_LO_UNION.dst_addr_31_0 = (uint32_t)(uintptr_t)dstBuf;
-  pkt.DST_ADDR_HI_UNION.dst_addr_63_32 = (uint32_t)((uintptr_t)dstBuf >> 32);
-
-  if (signalAddr != nullptr) {
-    pkt.SIGNAL_CTRL_UNION.signal_operation = SDMA_SIGNAL_OP_ADD64_MI4;
-    pkt.SIGNAL_ADDR_LO_UNION.signal_addr_31_3 =
-      (uint32_t)((uintptr_t)signalAddr >> 3);
-    pkt.SIGNAL_ADDR_HI_UNION.signal_addr_63_32 =
-      (uint32_t)((uintptr_t)signalAddr >> 32);
-    pkt.SIGNAL_DATA_LO_UNION.signal_data_31_0 = (uint32_t)(signalData);
-    pkt.SIGNAL_DATA_HI_UNION.signal_data_63_32 = (uint32_t)(signalData >> 32);
-  }
 
   return pkt;
 }

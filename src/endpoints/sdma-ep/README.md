@@ -221,8 +221,8 @@ CDNA4 does not use OSS7.0. MI350X (gfx950) carries SDMA 4.4.5,
 which uses the same SDMA 4.4.x packet format as MI300X (gfx942,
 SDMA 4.4.2). Build gfx950 with the default pre-OSS7 packets.
 Enabling `XIO_SDMA_OSS7` on gfx950 makes the SDMA engine misinterpret
-the fused 19-DWORD copy-and-signal packet as a 7-DWORD linear copy
-followed by unrelated packets.
+the fused copy-and-signal packet as a 7-DWORD linear copy followed by
+unrelated packets.
 
 ### Architecture-Based Auto-Detection
 
@@ -260,7 +260,7 @@ The following OSS7.0 packet structs are defined in
 | Struct | DWORDs | Description |
 |--------|--------|-------------|
 | `SDMA_PKT_COPY_LINEAR_PHY_MI4` | 8 | Physical linear copy with scope, mtype, and temporal hints |
-| `SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4` | 19 | Combined copy + poll-wait + atomic-signal in one packet |
+| `SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4` | 7, 12, 14 or 19 | Combined copy + poll-wait + atomic-signal in one packet; the wait and signal sections are only present when the header announces them |
 | `SDMA_PKT_WRITE_LINEAR_MI4` | 5 | Linear write with cache attributes |
 | `SDMA_PKT_FENCE_MI4` | 4 | Fence with mtype, scope, and temporal hints |
 | `SDMA_PKT_FENCE_64B_MI4` | 5 | 64-bit fence (8-byte aligned addresses) |
@@ -276,12 +276,23 @@ packets** in the SDMA ring: a `COPY_LINEAR` (7 DWORDs)
 followed by an `ATOMIC` (8 DWORDs) for the signal increment.
 
 On OSS7.0, the `COPY_LINEAR_WAIT_SIGNAL_MI4` packet fuses
-both operations into a **single 19-DWORD packet**. The
-`anvil::put_signal_counter_impl` template in
-`anvil_device.hpp` uses this fused path when
-`XIO_SDMA_OSS7` is enabled and a copy is combined with a
-signal and/or counter, eliminating a separate
-reserve/place/submit cycle for one of the atomics.
+both operations into a **single packet**. The header's `wait` and
+`signal` bits announce which sections follow, so the packet is the
+header and the 6-DWORD copy, plus the 7-DWORD wait section and the
+5-DWORD signal section when present: 7, 12, 14 or 19 DWORDs. A copy
+with a signal is 12 DWORDs. The builder fills the fixed 19-DWORD
+`SDMA_PKT_COPY_LINEAR_WAIT_SIGNAL_MI4` struct, and
+`CompactCopyWaitSignalMI4` packs it into the stream the engine reads;
+`ExpandCopyWaitSignalMI4` is the inverse and is bounded by the DWORDs
+available. `put_signal_counter_impl` in `sdma_device.hpp` uses this
+fused path when `XIO_SDMA_OSS7` is enabled and a copy is combined with
+a signal and/or counter, eliminating a separate reserve/place/submit
+cycle for one of the atomics.
+
+Sub-op 0 is shared with the legacy `COPY_LINEAR`, which `put()` still
+emits. `SdmaQueue::dump()` treats a sub-op 0 header as a fused packet
+only when its `wait` or `signal` bit (bits 30 and 31, reserved in the
+legacy header) is set; otherwise it is a plain 7-DWORD copy.
 
 ### Cache and Scope Fields
 
@@ -296,9 +307,11 @@ present on pre-OSS7 hardware:
   flags for fine-grained cache control
 
 These are zero-initialized by the default packet creation
-helpers. Callers that need non-default cache behaviour can
-set the fields on the returned struct before placing the
-packet.
+helpers, except that `CreateCopyWaitSignalPacketMI4` sets the wait,
+copy source, copy destination and signal scopes to system scope so
+the copy and signal are visible to other GPUs and the host. Callers
+that need non-default cache behaviour can set the fields on the
+returned struct before placing the packet.
 
 ### Source of Truth
 
