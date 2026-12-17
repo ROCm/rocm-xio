@@ -47,6 +47,10 @@ __global__ void sdmaAllgatherKernel(AllgatherArgs args, int nBlocks,
   const int warpId = threadIdx.x / WARP_SIZE;
   const int nPeer = nranks - 1;
 
+  // Start every iteration together: no rank copies before all ranks arrived.
+  crossGpuBarrier(args.remoteBarrierSignals, args.localBarrierSignals,
+                  blockIdx.x, nPeer, expectedSignal);
+
   // Only use warpId < nPeer (7 warps for 8 ranks)
   if (warpId >= nPeer)
     return;
@@ -86,6 +90,11 @@ __global__ void allgatherTriggerKernel(AllgatherArgs args, int nBlocks,
                                        uint64_t expectedSignal) {
   const int nPeer = args.nranks - 1;
   const int tid = threadIdx.x;
+
+  // Same start barrier as the device-initiated kernel: no rank releases its
+  // preprogrammed copies before all ranks have arrived.
+  crossGpuBarrier(args.remoteBarrierSignals, args.localBarrierSignals,
+                  blockIdx.x, nPeer, expectedSignal);
 
   // Single thread increments the trigger flag to signal host-programmed SDMA
   if (tid == 0) {
@@ -175,7 +184,7 @@ public:
 
         // Wait for trigger to reach expected value, then transfer data
         hostHandles_[peer].wait_flag_then_put(&args.triggerFlags[0],
-                                              expectedTrigger, src, dst, bytes);
+                                              expectedTrigger, dst, src, bytes);
 
         // Signal completion to peer
         hostHandles_[peer].signal(args.remoteSdmaSignals[peerIdx], signalValue);
