@@ -6,8 +6,8 @@
 # coverage-unit.sh
 #
 # Line coverage of the library's host code from the tests that need no
-# hardware. Builds the tree with -DXIO_COVERAGE=ON, runs those tests and
-# writes what llvm-cov makes of the profiles they leave.
+# hardware. Builds the tree with -DXIO_USE_CODE_COVERAGE=ON, runs those
+# tests and writes what llvm-cov makes of the profiles they leave.
 #
 #   scripts/test/coverage-unit.sh [cmake arguments...]
 #
@@ -35,11 +35,11 @@ JOBS="${JOBS:-$(nproc)}"
 
 banner() { echo "=== $* ==="; }
 
-banner "Configuring ${BUILD_DIR} with XIO_COVERAGE=ON"
+banner "Configuring ${BUILD_DIR} with XIO_USE_CODE_COVERAGE=ON"
 cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=ON \
-    -DXIO_COVERAGE=ON \
+    -DXIO_USE_CODE_COVERAGE=ON \
     -DROCM_PATH="${ROCM_PATH}" \
     -DCMAKE_CXX_COMPILER="${ROCM_PATH}/llvm/bin/clang++" \
     "$@"
