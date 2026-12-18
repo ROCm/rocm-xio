@@ -107,6 +107,17 @@ uint8_t ionic_dv_ctx_get_udma_count(struct ibv_context* ibctx);
 uint8_t ionic_dv_ctx_get_udma_mask(struct ibv_context* ibctx);
 
 /**
+ * ionic_dv_ctx_get_rdma_version - Get the RDMA version of the device.
+ *
+ * The version selects the opcode numbers of a work request: a version 1
+ * device and a version 2 device number them differently. An application that
+ * writes its own WQEs has to use the set of this version.
+ *
+ * Returns 0 if ibctx is not an ionic context.
+ */
+uint8_t ionic_dv_ctx_get_rdma_version(struct ibv_context* ibctx);
+
+/**
  * ionic_dv_pd_get_udma_mask - Get mask of udma pipeline ids of pd or parent
  * domain.
  */

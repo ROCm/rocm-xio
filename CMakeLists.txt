@@ -273,7 +273,7 @@ option(GDA_BNXT "Build BNXT (Broadcom Thor 2) RDMA provider" ON)
 option(GDA_MLX5 "Build MLX5 (Mellanox ConnectX) RDMA provider" OFF)
 option(GDA_IONIC "Build IONIC (Pensando) RDMA provider" OFF)
 set(IONIC_FW_VERSION "2" CACHE STRING
-    "Ionic firmware opcode version (1 or 2)")
+    "Ionic RDMA opcode version (1 or 2) to use when libionic cannot report the device's")
 option(GDA_ERNIC "Build ROCm ERNIC RDMA provider" OFF)
 
 # Unified rdma-core build with vendor DV patches.

@@ -81,6 +81,24 @@ cmake --build . --target all
 cmake -DGDA_BNXT=ON -DGDA_MLX5=ON -DGDA_IONIC=OFF ..
 ```
 
+### Ionic RDMA version
+
+Version 1 and version 2 of Ionic RDMA number the work request opcodes
+differently, and a device fails every work request that carries the other
+version's numbers. The Ionic backend asks the device for its version when it
+sets up the GPU queue pair and uses that version's opcodes, so one build serves
+both. It prints the version it found:
+
+```text
+rdma_ep::ionic: device RDMA version 1
+```
+
+The version comes from `ionic_dv_ctx_get_rdma_version()`, which the
+`rdma-core/ionic-gda` patches add to `libionic.so`. With a `libionic.so` built
+before that patch the backend says so and uses the opcodes of
+`IONIC_FW_VERSION` (default 2), as it always did; rebuild rdma-core with the
+`install-rdma-core` target to pick the patch up.
+
 ### Run with loopback (no remote peer needed)
 
 ```bash

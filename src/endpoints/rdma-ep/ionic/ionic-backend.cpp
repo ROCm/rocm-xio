@@ -47,6 +47,47 @@ void* ionicdv_lib_handle_ = nullptr;
 using qp_set_gda_fn = int (*)(struct ibv_qp*, bool, bool);
 qp_set_gda_fn ionic_qp_set_gda_ = nullptr;
 
+#if defined(GDA_IONIC)
+// Version 1 and version 2 of ionic RDMA number the work request opcodes
+// differently, and a device fails every work request that carries the other
+// version's numbers. The QueuePair is constructed with the set of
+// IONIC_FW_VERSION; replace it with the set of the device's own version.
+void ionic_select_opcodes(QueuePair* qp, struct ibv_context* context) {
+  int version = 0;
+  if (ionic_dv.ctx_get_rdma_version)
+    version = ionic_dv.ctx_get_rdma_version(context);
+
+  if (version <= 0) {
+    fprintf(stderr,
+            "rdma_ep::ionic: libionic does not report the device's RDMA "
+            "version; using the opcodes of version %d (IONIC_FW_VERSION). "
+            "Rebuild rdma-core (the install-rdma-core target) to have the "
+            "version read from the device.\n",
+            IONIC_FW_VERSION);
+    return;
+  }
+
+  if (version >= 2) {
+    qp->op_rdma_write_ = IONIC_V2_OP_RDMA_WRITE;
+    qp->op_rdma_write_imm_ = IONIC_V2_OP_RDMA_WRITE_IMM;
+    qp->op_rdma_read_ = IONIC_V2_OP_RDMA_READ;
+    qp->op_atomic_fa_ = IONIC_V2_OP_ATOMIC_FA;
+    qp->op_atomic_cs_ = IONIC_V2_OP_ATOMIC_CS;
+  } else {
+    qp->op_rdma_write_ = IONIC_V1_OP_RDMA_WRITE;
+    qp->op_rdma_write_imm_ = IONIC_V1_OP_RDMA_WRITE_IMM;
+    qp->op_rdma_read_ = IONIC_V1_OP_RDMA_READ;
+    qp->op_atomic_fa_ = IONIC_V1_OP_ATOMIC_FA;
+    qp->op_atomic_cs_ = IONIC_V1_OP_ATOMIC_CS;
+  }
+  fprintf(stderr, "rdma_ep::ionic: device RDMA version %d%s\n", version,
+          (version >= 2) == (IONIC_FW_VERSION >= 2)
+            ? ""
+            : " (not the IONIC_FW_VERSION this was built for; using the "
+              "device's)");
+}
+#endif // defined(GDA_IONIC)
+
 } // anonymous namespace
 
 #if defined(GDA_IONIC)
@@ -79,6 +120,12 @@ int Backend::ionic_dv_dl_init() {
   if (dlsym_load(ionic_qp_set_gda_, ionicdv_lib_handle_, "ionic_dv_qp_set_gda",
                  "rdma_ep::ionic") != 0)
     return -1;
+
+  // Optional: a libionic built before the accessor was added still works,
+  // with the opcode set chosen at build time.
+  ionic_dv.ctx_get_rdma_version =
+    reinterpret_cast<uint8_t (*)(struct ibv_context*)>(
+      dlsym(ionicdv_lib_handle_, "ionic_dv_ctx_get_rdma_version"));
 
   ionicdv_handle_ = ionicdv_lib_handle_;
   return 0;
@@ -166,6 +213,8 @@ void Backend::ionic_create_cqs(int ncqes) {
 void Backend::ionic_initialize_gpu_qp() {
   if (!host_qp_ || !cq_ || !qp_)
     return;
+
+  ionic_select_opcodes(host_qp_, context_);
 
   struct ionic_dv_ctx dvctx;
   memset(&dvctx, 0, sizeof(dvctx));
