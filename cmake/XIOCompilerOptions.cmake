@@ -13,7 +13,8 @@
 # Most sources here are HIP, compiled once for the host and once for each
 # GPU. Instrumentation is for the host side only: device code has no
 # profile or sanitizer runtime to link against. xio_add_host_compile_options()
-# is how a flag is given to the host side alone.
+# and xio_add_host_link_options() are how a flag is given to the host side
+# alone.
 
 include(XIOClangCompilerOptions)
 include(XIOGNUCompilerOptions)
@@ -32,6 +33,18 @@ function(xio_add_host_compile_options)
         add_compile_options(
           "$<$<COMPILE_LANGUAGE:C,CXX>:${flag}>"
           "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host ${flag}>")
+    endforeach()
+endfunction()
+
+# The same for the link. A HIP link is of the host program and of the
+# device code in it, and the clang of ROCm 10.2 hands an option it is given
+# to both: "unsupported option '-fsanitize=thread' for target
+# 'amdgpu-amd-amdhsa'".
+function(xio_add_host_link_options)
+    foreach(flag IN LISTS ARGN)
+        add_link_options(
+          "$<$<NOT:$<LINK_LANGUAGE:HIP>>:${flag}>"
+          "$<$<LINK_LANGUAGE:HIP>:SHELL:-Xarch_host ${flag}>")
     endforeach()
 endfunction()
 
@@ -77,7 +90,7 @@ function(xio_add_code_coverage)
           "XIO_USE_CODE_COVERAGE: the C++ compiler is not clang, so only HIP "
           "sources are measured. Set CMAKE_CXX_COMPILER to ROCm's clang++.")
     endif()
-    add_link_options(-fprofile-instr-generate)
+    xio_add_host_link_options(-fprofile-instr-generate)
 endfunction()
 
 # The warning sets of XIOClangCompilerOptions.cmake and

@@ -46,7 +46,7 @@ function(xio_add_sanitizers)
           -fsanitize=${sanitize}
           -fno-sanitize-recover=all
           -fno-omit-frame-pointer)
-        add_link_options(-fsanitize=${sanitize})
+        xio_add_host_link_options(-fsanitize=${sanitize})
     endif()
 
     # clang-only
@@ -63,6 +63,8 @@ function(xio_add_sanitizers)
           -fsanitize=integer
           -fsanitize-minimal-runtime
           -fno-sanitize-recover=integer)
-        add_link_options(-fsanitize=integer -fsanitize-minimal-runtime)
+        xio_add_host_link_options(
+          -fsanitize=integer
+          -fsanitize-minimal-runtime)
     endif()
 endfunction()
