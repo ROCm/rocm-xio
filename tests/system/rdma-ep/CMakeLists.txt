@@ -149,6 +149,18 @@ xio_add_script_test(
 set_tests_properties(rdma-ep-batch-4-queues-2 PROPERTIES
   FIXTURES_REQUIRED RDMA_HW)
 
+# A GPU and no NIC: the test writes the completion queue itself.
+if(GDA_BNXT OR GDA_IONIC)
+  xio_add_test(
+    NAME test-rdma-completion-errors
+    SOURCE test-rdma-completion-errors.hip
+    LABELS system rdma
+    TIMEOUT 60
+    INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/src/endpoints/rdma-ep
+    GPU
+  )
+endif()
+
 if(GDA_MLX5)
   xio_add_test(
     NAME test-rdma-host-posting

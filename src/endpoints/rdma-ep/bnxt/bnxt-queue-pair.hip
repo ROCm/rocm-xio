@@ -94,19 +94,11 @@ __device__ void Ops::ring_doorbell_only(QueuePair& qp) {
   ring_doorbell(qp, qp.bnxt_sq_.tail);
 }
 
-__device__ void Ops::check_cqe_error(QueuePair& qp,
-                                     struct bnxt_re_req_cqe* cqe) {
-  (void)qp;
-  struct bnxt_re_bcqe* hdr =
-    (struct bnxt_re_bcqe*)((char*)cqe + sizeof(struct bnxt_re_req_cqe));
-  uint32_t flg_val = hdr->flg_st_typ_ph;
-  __threadfence();
-  uint8_t status = (flg_val >> BNXT_RE_BCQE_STATUS_SHIFT) &
+__device__ void Ops::check_cqe_error(QueuePair& qp, uint32_t flg_st_typ_ph) {
+  uint8_t status = (flg_st_typ_ph >> BNXT_RE_BCQE_STATUS_SHIFT) &
                    BNXT_RE_BCQE_STATUS_MASK;
-  if (status != BNXT_RE_REQ_ST_OK) {
-    printf("rdma_ep::bnxt: CQ Error status=0x%x\n", status);
-    abort();
-  }
+  if (status != BNXT_RE_REQ_ST_OK)
+    qp.record_cqe_error(status);
 }
 
 __device__ void Ops::ack_cq(QueuePair& qp, uint32_t db_idx) {
@@ -138,6 +130,17 @@ __device__ void Ops::poll_cq_until(QueuePair& qp,
       return;
     poll_count++;
 
+    // A QP that has failed completes nothing more: do not wait on it.
+    if (qp.completion_errors()) {
+      if (cq_dirty) {
+        uint32_t db_idx = (cq_cons % cq_depth) | (cq_epoch << 24);
+        ack_cq(qp, db_idx);
+        qp.bnxt_cq_.head = cq_cons;
+        qp.bnxt_cq_.flags = (qp.bnxt_cq_.flags & ~1u) | cq_epoch;
+      }
+      return;
+    }
+
     uint32_t sq_tail = __hip_atomic_load(&qp.bnxt_sq_.tail, __ATOMIC_SEQ_CST,
                                          __HIP_MEMORY_SCOPE_AGENT);
     uint32_t sq_head = qp.bnxt_sq_.head;
@@ -166,6 +169,8 @@ __device__ void Ops::poll_cq_until(QueuePair& qp,
 
     if (phase != phase_exp)
       continue;
+
+    check_cqe_error(qp, flg);
 
     uint32_t con = cqe->con_indx & 0xFFFF;
     uint32_t new_head = (con * GDA_BNXT_WQE_SLOT_COUNT) % sq_depth;

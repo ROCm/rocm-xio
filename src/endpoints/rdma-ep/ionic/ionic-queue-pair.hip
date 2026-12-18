@@ -123,11 +123,13 @@ __device__ void Ops::poll_wave_cqes(QueuePair& qp, uint64_t activemask) {
 
   uint32_t msn = byteswap<uint32_t>(cqe->send.msg_msn);
 
+  // A failed work request. The QP completes nothing after it, so the waits
+  // in quiet_internal() end once this is recorded.
   if (!!(qtf_be & byteswap<uint32_t>(IONIC_V1_CQE_ERROR))) {
 #ifdef DEBUG
     printf("rdma_ep::ionic: QUIET ERROR\n");
 #endif
-    abort();
+    qp.record_cqe_error(byteswap<uint32_t>(cqe->status_length));
   }
 
   uint64_t my_lane_mask = 1ull << lane;
@@ -165,11 +167,13 @@ __device__ void Ops::quiet_internal_ccqe(QueuePair& qp, uint64_t activemask,
     msn = byteswap<uint32_t>(cqe->send.msg_msn);
   }
 
+  // The one CQE of a CCQE queue keeps its error, so record it once.
   if (!!(qtf_be & byteswap<uint32_t>(IONIC_V1_CQE_ERROR))) {
 #ifdef DEBUG
     printf("rdma_ep::ionic: QUIET ERROR (CCQE)\n");
 #endif
-    abort();
+    if (!qp.completion_errors())
+      qp.record_cqe_error(byteswap<uint32_t>(cqe->status_length));
   }
 }
 
@@ -188,7 +192,8 @@ __device__ void Ops::quiet_internal_ccqe_single(QueuePair& qp, uint32_t cons) {
 #ifdef DEBUG
     printf("rdma_ep::ionic: QUIET ERROR (CCQE single)\n");
 #endif
-    abort();
+    if (!qp.completion_errors())
+      qp.record_cqe_error(byteswap<uint32_t>(cqe->status_length));
   }
 }
 
@@ -201,8 +206,9 @@ __device__ void Ops::quiet_internal(QueuePair& qp, uint64_t activemask,
     return;
   }
 
+  // A QP that has failed completes nothing more: do not wait on it.
   unsigned poll_count = 0;
-  while ((qp.sq_msn_ - cons) & 0x800000) {
+  while (((qp.sq_msn_ - cons) & 0x800000) && !qp.completion_errors()) {
     if (qp.stopRequested_ && poll_count % 100 == 0 && *qp.stopRequested_)
       return;
     poll_count++;
@@ -211,7 +217,7 @@ __device__ void Ops::quiet_internal(QueuePair& qp, uint64_t activemask,
       continue;
 
     unsigned inner_count = 0;
-    while ((qp.sq_msn_ - cons) & 0x800000) {
+    while (((qp.sq_msn_ - cons) & 0x800000) && !qp.completion_errors()) {
       if (qp.stopRequested_ && inner_count % 100 == 0 && *qp.stopRequested_) {
         ionic_lock_release(&qp.cq_lock_);
         return;

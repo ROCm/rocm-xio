@@ -11,6 +11,7 @@
 #include "gda-backend.hpp"
 
 #include <cassert>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 
@@ -640,6 +641,37 @@ void Backend::setup_gpu_qp() {
 
   fprintf(stderr, "rdma_ep: GPU QueuePair initialized (provider=%s)\n",
           provider_name(provider_));
+}
+
+int Backend::completion_errors(uint32_t* first_status) {
+  if (first_status)
+    *first_status = 0;
+  if (!host_qp_ || !gpu_qp_)
+    return 0;
+
+  // The GPU's copy of the QueuePair holds the counts. Its fields are at the
+  // offsets they have in the host's copy.
+  const size_t errors_at = static_cast<size_t>(
+    reinterpret_cast<const char*>(&host_qp_->cqe_errors_) -
+    reinterpret_cast<const char*>(host_qp_));
+  const size_t status_at = static_cast<size_t>(
+    reinterpret_cast<const char*>(&host_qp_->cqe_first_status_) -
+    reinterpret_cast<const char*>(host_qp_));
+  const char* gpu = reinterpret_cast<const char*>(gpu_qp_);
+  uint32_t errors = 0;
+  uint32_t status = 0;
+  if (hipMemcpy(&errors, gpu + errors_at, sizeof(errors),
+                hipMemcpyDeviceToHost) != hipSuccess ||
+      hipMemcpy(&status, gpu + status_at, sizeof(status),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    fprintf(stderr, "rdma_ep: could not read the completion error count of "
+                    "the GPU QueuePair\n");
+    return -1;
+  }
+  if (first_status)
+    *first_status = status;
+  return errors > static_cast<uint32_t>(INT_MAX) ? INT_MAX
+                                                 : static_cast<int>(errors);
 }
 
 int Backend::connect_to_peer(const DestInfo& remote) {

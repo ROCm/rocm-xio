@@ -64,6 +64,11 @@ CURRENT_CONFIG="v${VERSION}"
 CURRENT_CONFIG="${CURRENT_CONFIG} bnxt=${GDA_BNXT}"
 CURRENT_CONFIG="${CURRENT_CONFIG} ionic=${GDA_IONIC}"
 CURRENT_CONFIG="${CURRENT_CONFIG} ernic=${GDA_ERNIC}"
+# The vendor patches are part of the configuration: a new or changed patch
+# rebuilds the tree it is applied to.
+PATCH_SUM="$(find "${PATCHES_DIR}" -name '0*.patch' -print0 | sort -z |
+  xargs -0 -r cat | sha256sum | cut -c1-12)"
+CURRENT_CONFIG="${CURRENT_CONFIG} patches=${PATCH_SUM}"
 
 if [ -f "${STAMP_FILE}" ]; then
   PREV_CONFIG="$(cat "${STAMP_FILE}")"

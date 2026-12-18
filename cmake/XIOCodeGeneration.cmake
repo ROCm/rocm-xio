@@ -42,18 +42,31 @@ function(setup_code_generation)
     )
   endif()
 
-  # NVMe header fetching
+  # NVMe header fetching. The headers are downloaded at a pinned kernel tag
+  # unless XIO_KERNEL_HEADERS_DIR names a kernel tree to copy them from.
+  set(XIO_KERNEL_HEADERS_DIR "" CACHE PATH
+    "Kernel source or headers tree to take the NVMe headers from instead of downloading them, e.g. /lib/modules/<release>/build")
   set(NVME_FETCH_SCRIPT
     ${PROJECT_SOURCE_DIR}/scripts/build/fetch-nvme-headers.sh)
   set(NVME_KERNEL_HEADERS
     ${GEN_NVME_HEADERS_DIR}/linux-nvme.h
     ${GEN_NVME_HEADERS_DIR}/linux-nvme_ioctl.h)
 
+  if(XIO_KERNEL_HEADERS_DIR)
+    set(NVME_FETCH_COMMENT
+      "Copying NVMe headers from ${XIO_KERNEL_HEADERS_DIR}")
+  else()
+    set(NVME_FETCH_COMMENT
+      "Fetching NVMe headers from Linux kernel repository")
+  endif()
+
   add_custom_command(
     OUTPUT ${NVME_KERNEL_HEADERS}
     COMMAND ${NVME_FETCH_SCRIPT} ${GEN_NVME_HEADERS_DIR}
+      ${XIO_KERNEL_HEADERS_DIR}
     DEPENDS ${NVME_FETCH_SCRIPT}
-    COMMENT "Fetching NVMe headers from Linux kernel repository"
+    COMMENT "${NVME_FETCH_COMMENT}"
+    VERBATIM
   )
 
   add_custom_target(fetch-nvme-headers

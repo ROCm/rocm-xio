@@ -46,10 +46,7 @@ CTEST_LABEL_EXCLUDE="${CTEST_LABEL_EXCLUDE-kv}"
 #   nvme-qid-quiesce-stress, nvme-qid-recreate-gpu-stress  Both need the
 #       kernel module's snapshot of the driver's I/O queues, which it
 #       cannot take on the guest's kernel ("could not resolve pci_dev").
-#   nvme-smoke-batch-128  A batch wider than one wavefront fails about one
-#       run in two on the emulated GPU: the drive rejects a command of the
-#       batch as malformed. Batches of 16 and under are reliable.
-CTEST_EXCLUDE="${CTEST_EXCLUDE-queues-[0-9]|nvme-qid-quiesce-stress|nvme-qid-recreate-gpu-stress|nvme-smoke-batch-128}"
+CTEST_EXCLUDE="${CTEST_EXCLUDE-queues-[0-9]|nvme-qid-quiesce-stress|nvme-qid-recreate-gpu-stress}"
 if [ -n "${CTEST_EXCLUDE_EXTRA:-}" ]; then
     CTEST_EXCLUDE="${CTEST_EXCLUDE:+${CTEST_EXCLUDE}|}${CTEST_EXCLUDE_EXTRA}"
 fi

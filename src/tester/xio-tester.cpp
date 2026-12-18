@@ -558,16 +558,25 @@ int main(int argc, char** argv) {
 
   // Run endpoint test
   hipError_t err = endpoint->run(&baseConfig);
+
+  // An endpoint that cannot time each operation on its own (a batch, several
+  // queues) collects aggregate statistics instead and leaves them in
+  // timingStats. Report those from here on; the buffer is now the tester's.
+  if (!lessTiming && baseConfig.timingStats != nullptr) {
+    timingStats = baseConfig.timingStats;
+    lessTiming = true;
+  }
+
   if (err != hipSuccess) {
     std::cerr << "Endpoint run failed: " << hipGetErrorString(err)
               << " (error code: " << err << ")" << std::endl;
     freeQueue(hostSqeAddr, sqIsDevice, "submission queue");
     freeQueue(hostCqeAddr, cqIsDevice, "completion queue");
-    if (!lessTiming && hostStartTime != nullptr)
+    if (hostStartTime != nullptr)
       freeHostMemory(hostStartTime, XIO_HOST_MEM_MAPPED);
-    if (!lessTiming && hostEndTime != nullptr)
+    if (hostEndTime != nullptr)
       freeHostMemory(hostEndTime, XIO_HOST_MEM_MAPPED);
-    if (lessTiming && timingStats != nullptr)
+    if (timingStats != nullptr)
       freeHostMemory(timingStats, XIO_HOST_MEM_MAPPED);
     if (substepStats != nullptr)
       freeHostMemory(substepStats, XIO_HOST_MEM_MAPPED);
@@ -774,11 +783,11 @@ int main(int argc, char** argv) {
 
   freeQueue(hostSqeAddr, sqIsDevice, "submission queue");
   freeQueue(hostCqeAddr, cqIsDevice, "completion queue");
-  if (!lessTiming && hostStartTime != nullptr)
+  if (hostStartTime != nullptr)
     freeHostMemory(hostStartTime, XIO_HOST_MEM_MAPPED);
-  if (!lessTiming && hostEndTime != nullptr)
+  if (hostEndTime != nullptr)
     freeHostMemory(hostEndTime, XIO_HOST_MEM_MAPPED);
-  if (lessTiming && timingStats != nullptr)
+  if (timingStats != nullptr)
     freeHostMemory(timingStats, XIO_HOST_MEM_MAPPED);
   if (substepStats != nullptr)
     freeHostMemory(substepStats, XIO_HOST_MEM_MAPPED);
