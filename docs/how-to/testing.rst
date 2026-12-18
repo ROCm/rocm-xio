@@ -535,9 +535,10 @@ Code coverage
 made on ``main`` by ``.github/workflows/coverage.yml``, which writes them to the
 branch ``badges``. They are different measures.
 
-**Coverage** is of host code: of the lines the compiler instrumented, those a
-test ran. Code no test runs counts against it, so the paths that need an NVMe
-drive, an RDMA NIC or SDMA hardware keep it low. Two sets of tests add to it:
+**Host Code Cov.** is of host code: of the lines the compiler instrumented,
+those a test ran. Code no test runs counts against it, so the paths that need
+an NVMe drive, an RDMA NIC or SDMA hardware keep it low. Two sets of tests add
+to it:
 
 - The tests that need no hardware. ``scripts/test/coverage-unit.sh`` builds a
   tree with ``-DXIO_USE_CODE_COVERAGE=ON``, runs them and writes
@@ -545,7 +546,7 @@ drive, an RDMA NIC or SDMA hardware keep it low. Two sets of tests add to it:
 - The micro tests, built with ``-DXIO_MICRO_COVERAGE=ON``, which write
   ``build-micro/results/coverage/host.lcov``.
 
-**GPU coverage** is of device code, from the micro tests on the emulated GPU:
+**GPU Code Cov.** is of device code, from the micro tests on the emulated GPU:
 of the lines a test kernel has in its line table, those that ran. The badge
 gives that number of lines beside the percentage, because it is small: a
 ``__device__`` function that no test kernel uses has no code, and is absent
@@ -576,8 +577,8 @@ Device lines, micro tests           85%    92.3%      ``test-micro.yml``
 The measured figures are of 2026-12-18. About 490 more host lines that no test
 runs, or seven more device lines, would bring a figure under its floor: the
 answer is a test for them, with the hardware faked where it has to be, as
-``test-rdma-psn`` and ``test-ibv-wrapper-dmabuf`` do. The Coverage badge adds
-the host lines the micro tests run, and so reads higher than the first row.
+``test-rdma-psn`` and ``test-ibv-wrapper-dmabuf`` do. The Host Code Cov. badge
+adds the host lines the micro tests run, and so reads higher than the first row.
 
 ``coverage-unit.sh`` needs two things of the toolchain:
 

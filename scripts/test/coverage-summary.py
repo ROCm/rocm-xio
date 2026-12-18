@@ -94,6 +94,11 @@ def colour(pct):
     return "red"
 
 
+# The labels of the two README badges.
+HOST_LABEL = "Host Code Cov."
+GPU_LABEL = "GPU Code Cov."
+
+
 def badge(label, message, pct):
     return {"schemaVersion": 1, "label": label, "message": message,
             "color": colour(pct)}
@@ -161,7 +166,9 @@ def self_test():
         assert host["groups"] == {"src/common": [4, 2],
                                   "src/endpoints/nvme-ep": [1, 1]}, host
         assert gpu["lines"] == 2 and gpu["covered"] == 1, gpu
-        assert badge("coverage", "60%", percent(host))["color"] == "yellow"
+        assert badge(HOST_LABEL, "60%", percent(host)) == {
+            "schemaVersion": 1, "label": "Host Code Cov.", "message": "60%",
+            "color": "yellow"}
         assert colour(49.9) == "red" and colour(90) == "brightgreen"
         text = markdown(host, gpu, "src/")
         assert "| `src/common` | 4 | 2 | 50.0 |" in text, text
@@ -225,10 +232,10 @@ def main():
         out.mkdir(parents=True, exist_ok=True)
         if host:
             (out / "coverage.json").write_text(json.dumps(badge(
-                "coverage", f"{percent(host):.0f}%", percent(host))) + "\n")
+                HOST_LABEL, f"{percent(host):.0f}%", percent(host))) + "\n")
         if gpu:
             (out / "coverage-gpu.json").write_text(json.dumps(badge(
-                "GPU coverage",
+                GPU_LABEL,
                 f"{percent(gpu):.0f}% of {gpu['lines']} lines",
                 percent(gpu))) + "\n")
     if a.json:
