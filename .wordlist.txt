@@ -1408,6 +1408,7 @@ fio's
 kmod's
 
 # ===== Code coverage and sanitizers =====
+ASLR
 AddressSanitizer
 LeakSanitizer
 ThreadSanitizer
@@ -1423,6 +1424,7 @@ lcov
 libopenmpi
 openmpi
 profdata
+rnd
 sanitizer
 seccomp
 suppressions

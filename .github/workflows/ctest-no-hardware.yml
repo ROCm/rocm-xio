@@ -96,16 +96,21 @@ jobs:
           # AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer
           - sanitizer: asan
             option: XIO_USE_SANITIZERS
-          # ThreadSanitizer
+          # ThreadSanitizer. It keeps its bookkeeping at fixed addresses,
+          # which the 32 bits of mmap randomization Ubuntu 24.04 ships
+          # with can put the program in the way of. It then starts the
+          # program again with randomization off, a personality() call
+          # Docker's default seccomp profile refuses: "unable to disable
+          # ASLR". GitHub's runner images set vm.mmap_rnd_bits to 28 so
+          # that this does not come up (actions/runner-images#9491), and a
+          # container has its host's value. Should this leg start failing
+          # with that message, the setting has gone, and the leg then
+          # needs --security-opt seccomp=unconfined.
           - sanitizer: tsan
             option: XIO_USE_THREAD_SANITIZER
     container:
       image: rocm/dev-ubuntu-24.04:7.2
-      # ThreadSanitizer starts its program again with address space layout
-      # randomization off when the layout it finds does not suit it, which
-      # a container's default seccomp profile refuses ("unable to disable
-      # ASLR").
-      options: --user root --security-opt seccomp=unconfined
+      options: --user root
     env:
       LD_LIBRARY_PATH: /opt/rocm/lib:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
       HSA_FORCE_FINE_GRAIN_PCIE: '1'

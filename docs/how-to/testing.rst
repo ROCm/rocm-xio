@@ -630,16 +630,25 @@ linked:
        --label-exclude 'hardware|system|integration' \
        --resource-spec-file "$PWD/build-asan/ctest-resources.json"
 
-Three things to know:
+Four things to know:
 
 - The ``integration`` tests are left out. They build the examples against an
   installed library, and an example does not link the sanitizer runtime.
 - ``tests/sanitizers/tsan.supp`` lists the data races ThreadSanitizer is run
   past, and why. Today that is test-ep in emulation mode, whose kernel and
   responder are two host threads sharing queues with no atomics and no lock.
-- In a container, ThreadSanitizer needs ``--security-opt seccomp=unconfined``:
-  it starts its program again with address space layout randomization off,
-  which the default seccomp profile refuses.
+- ThreadSanitizer keeps its bookkeeping at fixed addresses, which the 32 bits
+  of mmap randomization Ubuntu 24.04 ships with (``vm.mmap_rnd_bits``) can put
+  the program in the way of. It then starts the program again with
+  randomization off. In a container that fails with "unable to disable ASLR",
+  because the default seccomp profile of Docker refuses the ``personality()``
+  call; run the container with ``--security-opt seccomp=unconfined``, or set
+  ``vm.mmap_rnd_bits`` to 28 on its host. GitHub's runners have 28, so the CI
+  leg needs neither.
+- CI has no GPU. On a machine that has one, some of the tests that use it
+  fail under the sanitizers for reasons inside the ROCm runtime: it leaks at
+  exit, it has a data race of its own, and its AddressSanitizer runtime
+  crashes when the HIP runtime allocates device memory. Seen with ROCm 10.2.
 
 ``-DXIO_STRICT_WARNINGS=ON`` compiles with the warning sets of
 ``cmake/XIOClangCompilerOptions.cmake`` and
