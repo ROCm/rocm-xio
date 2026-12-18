@@ -179,11 +179,11 @@ jobs:
             cat build-micro/results/report.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Of the library, src/, alone, which is the GPU Code Cov. badge. The
-      # floor is a little under what is measured (92.3% on 2026-12-18, 72
-      # of 78 lines), so that the figure cannot slide: raise it as cases
-      # are added. Seven more lines that no case runs would bring it under
-      # 85%.
+      # Of the library, src/, alone, and of the lines these tests' kernels
+      # have: the micro tests' part of the GPU Code Cov. badge. The floor
+      # is a little under what is measured (92.3% on 2026-12-18, 72 of 78
+      # lines), so that the figure cannot slide: raise it as cases are
+      # added. Seven more lines that no case runs would bring it under 85%.
       - name: Check the coverage of device code
         env:
           MIN_GPU_LINE_COVERAGE: 85

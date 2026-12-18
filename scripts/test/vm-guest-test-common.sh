@@ -16,12 +16,27 @@
 #   find_rocm              Set ROCM_PATH and update PATH.
 #   build_xio_tester       cmake configure + build xio-tester.
 #   load_kernel_module     Install udev rules and insmod rocm-xio.ko.
+#   write_coverage         With XIO_COVERAGE=1, what build_xio_tester has
+#                          the script run when it ends.
 #
 # Environment variables consumed (with defaults):
 #   SRC_DIR       rocm-xio source tree   (default: ~/rocm-xio)
 #   BUILD_DIR     cmake build directory  (default: $SRC_DIR/build)
 #   OFFLOAD_ARCH  GPU offload arch       (default: gfx1250)
 #   SKIP_GPU      Set to 1 to skip GPU bring-up  (default: 0)
+#   XIO_COVERAGE  Set to 1 to measure line coverage. Host code is built
+#                 with -DXIO_USE_CODE_COVERAGE=ON and device code with a
+#                 line table, and when the script ends, however it ends,
+#                 $BUILD_DIR/coverage holds:
+#                   host.lcov, host.txt  the host lines that ran, from
+#                       scripts/test/coverage-gcov.py
+#                   device/<program>     the device code of each program
+#                       that was built, for tests/micro/rocjitsu/
+#                       gpu-line-cov.py to look up what the rocjitsu
+#                       serving the GPU recorded
+#                   source-dir           $SRC_DIR, which the paths in a
+#                       line table of that device code start with
+#                 (default: 0)
 #   XIO_KERNEL_HEADERS_DIR  Kernel tree to take the NVMe headers from, for a
 #                 guest with no route to GitHub, e.g.
 #                 /lib/modules/$(uname -r)/build  (default: download them)
@@ -149,6 +164,19 @@ build_xio_tester() {
         echo "WARNING: no amdclang++/hipcc found under ${ROCM_PATH}" >&2
     fi
 
+    # With XIO_COVERAGE=1, ROCm's clang++ compiles the C++ sources too,
+    # because llvm-cov does not read the counts g++ writes. The line table
+    # of device code changes no instruction and is a small part of full
+    # debug info.
+    local coverage_flags=()
+    if [ "${XIO_COVERAGE:-0}" = "1" ]; then
+        coverage_flags=(
+            -DXIO_USE_CODE_COVERAGE=ON
+            "-DCMAKE_CXX_COMPILER=${ROCM_PATH}/llvm/bin/clang++"
+            "-DCMAKE_HIP_FLAGS=-Xarch_device -gline-tables-only")
+        trap write_coverage EXIT
+    fi
+
     # Release (not RelWithDebInfo): debug info inflates the HIP device-code
     # link step beyond 7 GiB, causing ld.lld to abort on standard GitHub
     # runners.  Optimisation level is unchanged (-O2/-O3), so GPU dispatch
@@ -162,6 +190,7 @@ build_xio_tester() {
         -DCMAKE_PREFIX_PATH="${ROCM_PATH}" \
         -DBUILD_TESTING=ON \
         ${XIO_KERNEL_HEADERS_DIR:+-DXIO_KERNEL_HEADERS_DIR="${XIO_KERNEL_HEADERS_DIR}"} \
+        "${coverage_flags[@]}" \
         ${CMAKE_EXTRA_FLAGS:-}
 
     banner "Building rocm-xio (xio-tester only)"
@@ -171,6 +200,31 @@ build_xio_tester() {
     local build_jobs
     build_jobs=$(( $(nproc) > 2 ? 2 : $(nproc) ))
     cmake --build "${BUILD_DIR}" --target xio-tester --parallel "${build_jobs}"
+}
+
+# What a coverage build ran, for the workflow to take out of the guest. It
+# is an EXIT trap, so that a run whose tests fail leaves it too, and it
+# does not change how the script ends.
+write_coverage() {
+    banner "Writing the coverage of what ran"
+    local out="${BUILD_DIR}/coverage" bin
+    mkdir -p "${out}/device"
+    python3 "${SRC_DIR}/scripts/test/coverage-gcov.py" \
+        --build "${BUILD_DIR}" --root "${SRC_DIR}" \
+        --lcov "${out}/host.lcov" --table "${out}/host.txt" ||
+        echo "WARNING: no host coverage was written" >&2
+    # Of each program with device code in it, only that: the rest of a
+    # program is of no use outside the guest.
+    while IFS= read -r -d '' bin; do
+        grep -q __CLANG_OFFLOAD_BUNDLE__ "${bin}" || continue
+        python3 "${SRC_DIR}/tests/micro/rocjitsu/gpu-line-cov.py" \
+            --extract "${bin}" "${out}/device/$(basename "${bin}")" ||
+            echo "WARNING: no device code taken from ${bin}" >&2
+    done < <(find "${BUILD_DIR}" -type f -executable \
+        -not -path '*/CMakeFiles/*' -not -path '*/_deps/*' \
+        -not -path "${out}/*" -print0)
+    realpath "${SRC_DIR}" > "${out}/source-dir"
+    ls -l "${out}" "${out}/device" || true
 }
 
 load_kernel_module() {
