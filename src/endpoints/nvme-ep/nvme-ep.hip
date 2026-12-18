@@ -4362,6 +4362,16 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   }
 
   // ---- Aggregate per-queue timing stats ----
+  // A caller that asked for per-op timing supplied no aggregate. A single
+  // lane hands its own stats over below; several lanes need one to fold into.
+  // Either way the caller owns config->timingStats from here on.
+  if (forcedLessTiming && numLanes > 1 && config->timingStats == nullptr) {
+    XioTimingStats* agg = nullptr;
+    if (xio::allocHostMemory(sizeof(XioTimingStats), (void**)&agg,
+                             "NVMe timing stats",
+                             XIO_HOST_MEM_MAPPED) == hipSuccess)
+      config->timingStats = agg;
+  }
   if (useLessTiming && numLanes > 1 && config->timingStats != nullptr) {
     XioTimingStats* agg = config->timingStats;
     agg->minDuration = ULLONG_MAX;
