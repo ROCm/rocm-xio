@@ -35,6 +35,7 @@ on:
       - 'kernel/vfu-dma/**'
       - 'scripts/build/generate-endpoint-files.sh'
       - 'scripts/build/extract-nvme-defines.sh'
+      - 'scripts/test/coverage-summary.py'
       - '.github/workflows/test-micro.yml'
   # On main too, so a failure there is seen against the commit that
   # caused it and the base cache is warm for the next pull request.
@@ -50,6 +51,7 @@ on:
       - 'kernel/vfu-dma/**'
       - 'scripts/build/generate-endpoint-files.sh'
       - 'scripts/build/extract-nvme-defines.sh'
+      - 'scripts/test/coverage-summary.py'
       - '.github/workflows/test-micro.yml'
 
 concurrency:
@@ -176,6 +178,19 @@ jobs:
           if [ -f build-micro/results/report.md ]; then
             cat build-micro/results/report.md >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # Of the library, src/, alone, which is the GPU coverage badge. The
+      # floor is a little under what is measured (92.3% on 2026-12-18, 72
+      # of 78 lines), so that the figure cannot slide: raise it as cases
+      # are added. Seven more lines that no case runs would bring it under
+      # 85%.
+      - name: Check the coverage of device code
+        env:
+          MIN_GPU_LINE_COVERAGE: 85
+        run: |
+          python3 scripts/test/coverage-summary.py \
+            --gpu build-micro/results/coverage/gpu.lcov \
+            --min-gpu "$MIN_GPU_LINE_COVERAGE"
 
       - name: Keep the results
         if: always()

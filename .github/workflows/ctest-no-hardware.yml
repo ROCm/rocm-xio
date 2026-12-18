@@ -81,3 +81,76 @@ jobs:
             --resource-spec-file "${GITHUB_WORKSPACE}/build/ctest-resources.json" \
             --parallel "$(nproc)" \
             --output-on-failure
+
+  # The same tests with the host code built for a sanitizer, which makes
+  # every report fatal (cmake/XIOSanitizers.cmake). Device code is not
+  # instrumented. Two legs, because the address and thread sanitizers
+  # cannot be combined.
+  sanitizers:
+    name: CTest with ${{ matrix.sanitizer }} (no hardware / no GPU)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer
+          - sanitizer: asan
+            option: XIO_USE_SANITIZERS
+          # ThreadSanitizer
+          - sanitizer: tsan
+            option: XIO_USE_THREAD_SANITIZER
+    container:
+      image: rocm/dev-ubuntu-24.04:7.2
+      # ThreadSanitizer starts its program again with address space layout
+      # randomization off when the layout it finds does not suit it, which
+      # a container's default seccomp profile refuses ("unable to disable
+      # ASLR").
+      options: --user root --security-opt seccomp=unconfined
+    env:
+      LD_LIBRARY_PATH: /opt/rocm/lib:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
+      HSA_FORCE_FINE_GRAIN_PCIE: '1'
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y \
+            cmake \
+            curl \
+            libcli11-dev \
+            libdrm-dev \
+            libopenmpi-dev \
+            openmpi-bin
+
+      # ROCm's clang for the C and C++ sources as well, so that every
+      # object is instrumented for the one sanitizer runtime the link uses.
+      - name: Configure and build
+        env:
+          SANITIZER_OPTION: ${{ matrix.option }}
+          CLANGXX: /opt/rocm/llvm/bin/clang++
+        run: |
+          cmake -S . -B build \
+            -DOFFLOAD_ARCH=gfx942:xnack+ \
+            -DROCM_PATH=/opt/rocm \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
+            -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+            "-D${SANITIZER_OPTION}=ON"
+          cmake --build build --target all -j "$(nproc)"
+
+      # Without the integration tests: they build the examples against an
+      # installed library, and an example does not link the sanitizer's
+      # runtime. tests/sanitizers/tsan.supp lists the races the thread
+      # sanitizer is run past, and why.
+      - name: Run CTests (--label-exclude hardware|system|integration)
+        run: |
+          export TSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/tests/sanitizers/tsan.supp"
+          ctest --test-dir "${GITHUB_WORKSPACE}/build" \
+            --label-exclude 'hardware|system|integration' \
+            --resource-spec-file "${GITHUB_WORKSPACE}/build/ctest-resources.json" \
+            --parallel "$(nproc)" \
+            --output-on-failure

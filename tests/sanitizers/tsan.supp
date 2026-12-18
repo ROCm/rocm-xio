@@ -1,0 +1,14 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# Data races ThreadSanitizer reports and the tests are run past: one per
+# line, with why. Used as TSAN_OPTIONS=suppressions=<this file>.
+#
+# test-ep in emulation mode runs the endpoint's kernel and its responder as
+# two host threads that share the submission and completion queues the way
+# a GPU and a device do: through plain and volatile stores and loads, with
+# no atomics and no lock. That is a data race to the C++ memory model,
+# whatever it does on the hardware the queues are meant for. Every report
+# of the tests that need no hardware is one of these (2026-12-18).
+race:xio::test_ep::

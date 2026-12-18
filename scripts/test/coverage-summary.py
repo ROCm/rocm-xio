@@ -8,6 +8,7 @@
       --host build-coverage/coverage/unit.lcov \\
       --host build-micro/results/coverage/host.lcov \\
       --gpu build-micro/results/coverage/gpu.lcov \\
+      [--min-host PCT] [--min-gpu PCT]
       [--markdown FILE] [--badges DIR] [--json FILE]
 
 --host  lcov of host code: scripts/test/coverage-unit.sh writes one from
@@ -21,6 +22,11 @@ compiler instrumented, run or not. Device code is every line a kernel of
 the micro tests has in its line table: a __device__ function that no test
 kernel uses has no code, and so is absent rather than uncovered.
 
+--min-host  fail when the host figure is below this percentage
+--min-gpu   the same for the device figure. A floor is set a little under
+            what is measured, so that the figure cannot slide; raise it as
+            tests are added. Nothing is written to --badges when a floor
+            is not met, so a badge keeps the last figure that met it.
 --markdown  the figures as tables, by directory
 --badges    a shields.io endpoint file for each figure there is:
             coverage.json and coverage-gpu.json
@@ -119,6 +125,14 @@ def markdown(host, gpu, only):
     return "\n".join(md)
 
 
+def below_floor(name, fig, floor):
+    """The message for a figure under its floor, or None."""
+    if floor is None or fig is None or percent(fig) >= floor:
+        return None
+    return (f"{name} coverage of {fig['covered']} of {fig['lines']} lines "
+            f"is {percent(fig):.1f}%, below the floor of {floor:g}%")
+
+
 def summarize(host_files, gpu_files, strip, only):
     out = []
     for files in (host_files, gpu_files):
@@ -154,6 +168,11 @@ def self_test():
         assert "50.0% of 2 lines" in text, text
         none, _ = summarize([], [tmp / "g.lcov"], ["/src/"], "src/")
         assert none is None
+        assert below_floor("Host", host, 60.0) is None
+        assert below_floor("Host", host, None) is None
+        assert below_floor("Host", None, 60.0) is None
+        assert "60.0%, below the floor of 60.1%" in \
+            below_floor("Host", host, 60.1)
     print("coverage-summary: self-test passed")
 
 
@@ -167,6 +186,8 @@ def main():
                         "default: /src/, where the micro tests mount the "
                         "repository")
     p.add_argument("--only", default="src/", metavar="PREFIX")
+    p.add_argument("--min-host", type=float, metavar="PCT")
+    p.add_argument("--min-gpu", type=float, metavar="PCT")
     p.add_argument("--markdown", metavar="FILE")
     p.add_argument("--badges", metavar="DIR")
     p.add_argument("--json", metavar="FILE")
@@ -192,6 +213,13 @@ def main():
     if a.markdown:
         with open(a.markdown, "a") as f:
             f.write(text + "\n")
+    failures = [m for m in (below_floor("Host", host, a.min_host),
+                            below_floor("Device", gpu, a.min_gpu)) if m]
+    for message in failures:
+        # The form GitHub Actions shows as an error on the run.
+        print(f"::error::{message}")
+    if failures:
+        return 1
     if a.badges:
         out = Path(a.badges)
         out.mkdir(parents=True, exist_ok=True)
