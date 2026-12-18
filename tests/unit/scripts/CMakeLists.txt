@@ -97,6 +97,12 @@ xio_add_bash_unit_test(
   test-rocm-xio-check
   ${CMAKE_SOURCE_DIR}/tests/unit/scripts/test-rocm-xio-check.sh)
 
+# The NVMe header fetch with a synthetic kernel tree and a stub curl: no
+# network.
+xio_add_bash_unit_test(
+  test-fetch-nvme-headers
+  ${CMAKE_SOURCE_DIR}/tests/unit/scripts/test-fetch-nvme-headers.sh)
+
 # Runtime BTF check: verifies struct nvme_queue field offsets against the
 # rocm_xio_nvmeq_layout mirror in the kernel module. Skips (exit 77) when
 # pahole or /sys/kernel/btf/nvme is absent, so this is safe in headless CI.

@@ -144,6 +144,9 @@ These run in CI without hardware:
   with the node query faked
 - ``test-script-*`` -- ``bash -n`` syntax checks for build, test,
   udev, and DKMS helper scripts
+- ``test-fetch-nvme-headers`` -- the NVMe header fetch, with a synthetic kernel
+  tree and a stub ``curl``: headers copied from a tree, a download, and that a
+  failed fetch leaves no file behind
 
 System tests
 ------------
