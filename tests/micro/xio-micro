@@ -78,11 +78,15 @@ REPO = HERE.parent.parent
 GUEST_REF = ("ghcr.io/sbates130272/qemu-tool-qcow-images"
              ":rocm-golden-dma-buf-20261216.g725f55c")
 # The CI images come from GHCR, where a mirror of Docker Hub's has the same
-# digests.
+# digests. The rocjitsu the tests run is not the CI image as it is: it is
+# that image with the patches of tests/micro/rocjitsu, which give line
+# coverage of device code. rocjitsu/build-image.sh makes it from
+# ROCJITSU_BASE, and names it as it is pinned here.
+ROCJITSU_BASE = ("ghcr.io/sbates130272/"
+                 "batesste-ci-images-ubuntu-rocm-rocjitsu"
+                 ":20261209.gf1eefd7-rocjitsu.c1beef0")
 IMAGES = {
-    "rocjitsu": "ghcr.io/sbates130272/"
-                "batesste-ci-images-ubuntu-rocm-rocjitsu"
-                ":20261209.gf1eefd7-rocjitsu.c1beef0",
+    "rocjitsu": "ghcr.io/sbates130272/xio-micro-rocjitsu-cov:c1beef0",
     "qemu": "ghcr.io/sbates130272/"
             "batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio"
             ":20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c",
@@ -1680,6 +1684,19 @@ $L/llvm-cov show -format=html $objs -output-dir=/results/coverage/html \
 """
 
 
+def lcov_lines(path, prefix):
+    """(lines, lines that ran) of the files under prefix in an lcov file."""
+    total = hit = 0
+    counted = False
+    for raw in Path(path).read_text().splitlines():
+        if raw.startswith("SF:"):
+            counted = raw[3:].startswith(prefix)
+        elif counted and raw.startswith("DA:"):
+            total += 1
+            hit += raw.split(",")[1] != "0"
+    return total, hit
+
+
 def gpu_coverage(info, runs):
     """Which GPU kernels ran, from rocjitsu's instruction-mix records of
     the local tier, against the kernels each binary defines, and what its
@@ -1895,6 +1912,9 @@ def step_report(a):
             total = (cov_dir / "host.txt").read_text().splitlines()[-1].split()
             host = {"regions": total[3], "functions": total[6],
                     "lines": total[9]}
+            # The library's own share: the rest is the tests' code.
+            host["src_lines"], host["src_lines_hit"] = lcov_lines(
+                cov_dir / "host.lcov", "/src/src/")
         else:
             host_error = (p.stdout.strip().splitlines() or ["no output"])[-1]
             failures.append(f"host coverage failed: {host_error}")
@@ -1967,8 +1987,14 @@ def step_report(a):
                       f"{f['hit']} | {100.0 * f['hit'] / f['lines']:.1f} |")
         pct = 100.0 * lines["lines_hit"] / lines["lines"] \
             if lines["lines"] else 0.0
+        src = [f for path, f in lines["files"].items()
+               if path.startswith("/src/src/")]
+        src_lines = sum(f["lines"] for f in src)
+        src_hit = sum(f["hit"] for f in src)
         md += ["", f"Total: {lines['lines_hit']} of {lines['lines']} lines "
-               f"({pct:.1f}%). lcov: `coverage/gpu.lcov`; by kernel and by "
+               f"({pct:.1f}%), of which the library, `src/`: {src_hit} of "
+               f"{src_lines} ({100.0 * src_hit / max(src_lines, 1):.1f}%). "
+               "lcov: `coverage/gpu.lcov`; by kernel and by "
                "log: `coverage/gpu.json`.", ""]
         if lines["problems"]:
             md += ["Not attributed:", ""] + \
@@ -1978,10 +2004,13 @@ def step_report(a):
 
     md += ["## Host code coverage", ""]
     if host:
-        md += [f"Lines {host['lines']}, functions {host['functions']}, "
-               f"regions {host['regions']} of `src/` and `tests/micro/` "
-               "as compiled into the test binaries (llvm-cov, both tiers "
-               "merged). Per-file table: `coverage/host.txt`; HTML: "
+        src_pct = 100.0 * host["src_lines_hit"] / max(host["src_lines"], 1)
+        md += [f"The library, `src/`: {host['src_lines_hit']} of "
+               f"{host['src_lines']} lines ({src_pct:.1f}%). With the tests' "
+               f"own code, `tests/micro/`: lines {host['lines']}, functions "
+               f"{host['functions']}, regions {host['regions']}. Both are "
+               "of what is compiled into the test binaries (llvm-cov, both "
+               "tiers merged). Per-file table: `coverage/host.txt`; HTML: "
                "`coverage/html/index.html`; lcov: `coverage/host.lcov`.", ""]
     elif host_error:
         md += [f"Failed: {host_error}.", ""]
@@ -2092,6 +2121,7 @@ def main():
     a.images["doorbell"] = a.doorbell_image or doorbell_tag()
     if a.step == "images":
         print(f"guest={GUEST_REF}")
+        print(f"rocjitsu-base={ROCJITSU_BASE}")
         for name, ref in a.images.items():
             print(f"{name}={ref}")
         return

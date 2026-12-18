@@ -3,9 +3,9 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# Build a rocjitsu image that carries the patches in this directory: the
-# pinned rocjitsu image with its `rocjitsu` binary rebuilt from the patched
-# source and the pc-coverage plugin added beside the plugins it ships.
+# Build the rocjitsu image the micro tests run: the CI's rocjitsu image with
+# its `rocjitsu` binary rebuilt from the source with the patches in this
+# directory, and the pc-coverage plugin added beside the plugins it ships.
 #
 #   tests/micro/rocjitsu/build-image.sh -s ROCM_SYSTEMS -c TOOLCHAIN \
 #     [-b BASE_IMAGE] [-t TAG] [-w DIR] [-r ROCM]
@@ -13,8 +13,10 @@
 #   -s  a rocm-systems checkout that has the commit the patches apply to
 #   -c  Docker image to compile in: a ROCm with amdclang, and cmake, ninja,
 #       ccache and patch. The micro tests' guest image is one.
-#   -b  the rocjitsu image to derive from (default: the pinned one)
-#   -t  tag of the image to build
+#   -b  the rocjitsu image to derive from (default: the one xio-micro names
+#       as rocjitsu-base)
+#   -t  tag of the image to build (default: the one xio-micro is pinned to,
+#       ready for `docker push`)
 #   -w  where the source is exported and built (about 1.5 GB, kept between
 #       runs so that a second build compiles only what changed)
 #   -r  the ROCm tree in the toolchain image (default: /opt/rocm)
@@ -28,20 +30,21 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 COMMIT=c1beef0
-# The rocjitsu image xio-micro is pinned to.
-BASE=$("$HERE/../xio-micro" images | sed -n 's/^rocjitsu=//p')
-if [ -z "$BASE" ]; then
+# The image to derive from and the name the result is pinned by.
+IMAGES=$("$HERE/../xio-micro" images)
+BASE=$(sed -n 's/^rocjitsu-base=//p' <<<"$IMAGES")
+TAG=$(sed -n 's/^rocjitsu=//p' <<<"$IMAGES")
+if [ -z "$BASE" ] || [ -z "$TAG" ]; then
   echo "build-image: xio-micro images names no rocjitsu image" >&2
   exit 1
 fi
-TAG=xio-micro-rocjitsu-cov:$COMMIT
 WORK=${TMPDIR:-/tmp}/xio-micro-rocjitsu
 ROCM=/opt/rocm
 SRC=
 TOOLCHAIN=
 
 usage() {
-  sed -n '6,25p' "$0"
+  sed -n '6,27p' "$0"
 }
 
 while getopts "s:c:b:t:w:r:h" opt; do
