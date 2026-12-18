@@ -67,6 +67,41 @@
   registration when the attempt fails, skips the attempt for host memory, and
   `QueuePair` reports a failed registration instead of crashing on a null
   region. BNXT keeps its non-dma-buf CQ path until support is confirmed.
+- Build: `-DXIO_KERNEL_HEADERS_DIR=<kernel tree>` takes the two Linux NVMe
+  headers from a kernel source or headers tree, such as
+  `/lib/modules/$(uname -r)/build`, and downloads nothing. Without it they are
+  still downloaded at the pinned tag. Either way a file is kept only if it is
+  the header, so a failed fetch leaves nothing behind for the next build to
+  trip over.
+- `xio-tester`: a run in which the endpoint itself switched to aggregate
+  timing (`nvme-ep` or `rdma-ep` with a batch or several queues, and no
+  `--less-timing`) prints its statistics. It printed "No valid timing data
+  collected".
+- `nvme-ep`: on an emulated controller (QEMU, SPDK vfio-user) a queue longer
+  than a page is taken from a transparent huge page, so that it is the
+  physically contiguous memory its creation with PC=1 says it is. It was
+  ordinary host memory, whose pages are scattered: the controller read every
+  command after the first page of the SQ from elsewhere, so a run of more than
+  64 commands at the default queue length stopped with a completion error. The
+  queue creation fails, naming a queue length that fits one page, when the
+  kernel gives no huge page.
+- `nvme-ep`: every run with aggregate timing fails when fewer I/Os completed
+  than were asked for, not only a run in which the endpoint forced that timing.
+  A run given `--less-timing` that stopped at a completion error exited 0.
+- `rdma-ep`: a completion the NIC reports in error is counted on the
+  `QueuePair`, with the status of the first, and no longer aborts the GPU
+  kernel. `quiet()` and `quiet_single()` return once a queue pair has failed,
+  `QueuePair::completion_errors()` and `first_error_status()` read the count
+  in a kernel, and `Backend::completion_errors()` reads it on the host.
+  `xio-tester rdma-ep` fails a run whose count is not zero; it used to report
+  success for work the NIC had refused. Ionic, BNXT and MLX5 count; the
+  `rocm-ernic` provider does not look at completion status.
+- `rdma-ep`: the Ionic backend reads the RDMA version of the device and uses
+  that version's work request opcodes. They were those of `IONIC_FW_VERSION`,
+  chosen at build time, and a device of the other version failed every work
+  request. The version comes from `ionic_dv_ctx_get_rdma_version()`, added by
+  a new `rdma-core/ionic-gda` patch; a new or changed patch now rebuilds
+  rdma-core.
 
 ### Removed
 
