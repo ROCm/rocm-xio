@@ -65,7 +65,7 @@ cmake --build "${BUILD_DIR}" \
     --target test-rdma-config test-rdma-vendors test-rdma-endian \
             test-rdma-common test-rdma-backend-config test-bnxt-sizing \
             test-dmabuf-verdict test-ibv-wrapper-dmabuf test-rdma-psn \
-            test-rdma-2node \
+            test-rdma-2node test-rdma-completion-errors \
     --parallel "$(( $(nproc) > 2 ? 2 : $(nproc) ))"
 
 load_kernel_module

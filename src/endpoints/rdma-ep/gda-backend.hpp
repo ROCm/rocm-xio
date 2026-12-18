@@ -88,6 +88,20 @@ public:
     return gpu_qp_;
   }
   /**
+   * @brief Work requests the NIC completed in error on the GPU QueuePair.
+   *
+   * Reads the count that GPU kernels keep on the QueuePair (see
+   * QueuePair::completion_errors()). A kernel whose work request fails
+   * returns early without an error of its own, so call this once the kernel
+   * has finished.
+   *
+   * @param first_status If not null, receives the provider's status of the
+   *        first failed completion.
+   * @return The number of failed completions, 0 when there is no GPU
+   *         QueuePair, or -1 if the count could not be read.
+   */
+  int completion_errors(uint32_t* first_status = nullptr);
+  /**
    * @brief Return the resolved provider backend.
    * @return Provider selected during initialization.
    */

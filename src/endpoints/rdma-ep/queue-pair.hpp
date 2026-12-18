@@ -177,6 +177,29 @@ public:
   /** @brief Ring the provider doorbell for single-lane postings. */
   __device__ void ring_doorbell_single();
 
+  /**
+   * @brief Number of work requests the NIC completed in error on this QP.
+   *
+   * A work request the NIC fails puts the QP in the error state: nothing
+   * posted after it is carried out. quiet() and quiet_single() therefore
+   * return once a failure has been seen, instead of waiting for completions
+   * that will not come, and a later post does not wait for queue space.
+   * Check this after quiet() or quiet_single(). Host code reads the same
+   * count with Backend::completion_errors().
+   *
+   * The rocm-ernic provider does not look at the status of a completion and
+   * always reports 0.
+   *
+   * @return 0 if every completion seen so far was a success.
+   */
+  __device__ uint32_t completion_errors() const;
+
+  /**
+   * @brief Status of the first failed completion.
+   * @return The provider's status code or syndrome, 0 if nothing has failed.
+   */
+  __device__ uint32_t first_error_status() const;
+
   /** @cond INTERNAL */
   // --- Common accessor for vendor code ---
   __device__ uint64_t get_same_qp_lane_mask();
@@ -191,6 +214,9 @@ public:
                                    uint8_t opcode, int64_t atomic_data,
                                    int64_t atomic_cmp, bool fetching);
 
+  // Called by a provider's CQ polling for a completion in error.
+  __device__ void record_cqe_error(uint32_t status);
+
   Provider provider_{Provider::UNKNOWN};
   volatile bool* stopRequested_{nullptr};
 
@@ -204,6 +230,9 @@ public:
   uint32_t lkey_{0};
   uint32_t qp_num_{0};
   uint32_t inline_threshold_{0};
+
+  uint32_t cqe_errors_{0};
+  uint32_t cqe_first_status_{0};
 
   uint64_t* nonfetching_atomic_{nullptr};
   uint32_t nonfetching_atomic_lkey_{0};
@@ -292,8 +321,7 @@ public:
   __device__ static uint32_t write_amo_wqe(QueuePair& qp, uintptr_t raddr,
                                            uint8_t opcode, int64_t atomic_data,
                                            int64_t atomic_cmp, bool fetching);
-  __device__ static void check_cqe_error(QueuePair& qp,
-                                         struct bnxt_re_req_cqe* cqe);
+  __device__ static void check_cqe_error(QueuePair& qp, uint32_t flg_st_typ_ph);
 };
 } // namespace bnxt
 #endif

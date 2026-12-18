@@ -277,6 +277,33 @@ on an ``Ops`` class, dispatched at compile time:
 The active vendor is selected by the CMake options ``GDA_BNXT``,
 ``GDA_MLX5``, ``GDA_IONIC``, or ``GDA_ERNIC``.
 
+Completion errors
+^^^^^^^^^^^^^^^^^
+
+A NIC reports a work request it cannot carry out as a completion in error, and
+puts the queue pair in the error state: nothing posted after it is carried out.
+The GPU code does not abort on one. It counts it on the ``QueuePair``, and from
+then on ``quiet()`` and ``quiet_single()`` return at once instead of waiting
+for completions that will not come.
+
+A kernel that posts work therefore checks the count after it waits:
+
+.. code-block:: cpp
+
+   qp->put_nbi_single(dst, src, size, true);
+   qp->quiet_single();
+   if (qp->completion_errors())
+     return; // qp->first_error_status() is the NIC's status
+
+The host reads the same count once the kernel has finished, with
+``Backend::completion_errors()``. ``xio-tester rdma-ep`` does, and fails the
+run when the count is not zero.
+
+The status is the provider's own: an ``ionic_status`` value for Ionic, the
+completion status of the request for BNXT, and the syndrome of the error
+completion for MLX5. The ``rocm-ernic`` provider does not look at the status
+of a completion and always reports no errors.
+
 Two-node RDMA test
 ^^^^^^^^^^^^^^^^^^
 

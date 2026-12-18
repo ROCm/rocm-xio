@@ -100,6 +100,8 @@ __device__ void Ops::check_cqe_error(QueuePair& qp, const mlx5_cqe64* cqe) {
   if (opcode == MLX5_CQE_REQ)
     return;
 
+  // The status recorded is the syndrome of a failed request, and the CQE
+  // opcode with bit 8 set for a completion that is not a request's at all.
   if (opcode == MLX5_CQE_REQ_ERR) {
     uint8_t syndrome = __hip_atomic_load(const_cast<uint8_t*>(
                                            &err_cqe->syndrome),
@@ -108,14 +110,16 @@ __device__ void Ops::check_cqe_error(QueuePair& qp, const mlx5_cqe64* cqe) {
     printf("rdma_ep::mlx5: CQE error "
            "syndrome=0x%x (%s)\n",
            syndrome, mlx5_syndrome_str(syndrome));
+    qp.record_cqe_error(syndrome);
   } else if (opcode == MLX5_CQE_INVALID) {
     printf("rdma_ep::mlx5: CQ invalid completion\n");
+    qp.record_cqe_error(0x100u | opcode);
   } else {
     printf("rdma_ep::mlx5: CQ unexpected "
            "opcode=0x%x\n",
            opcode);
+    qp.record_cqe_error(0x100u | opcode);
   }
-  abort();
 }
 
 __device__ static inline void mlx5_update_cq_ci(gda_mlx5_device_cq& cq) {
@@ -135,6 +139,10 @@ __device__ void Ops::poll_cq_until(QueuePair& qp,
   // persists across calls, so an empty CQ with nothing outstanding returns
   // and an empty CQ with WQEs in flight waits.
   for (;;) {
+    // A QP that has failed completes nothing more: do not wait on it.
+    if (qp.completion_errors())
+      return;
+
     uint16_t sq_tail = __hip_atomic_load(&sq.tail, __ATOMIC_ACQUIRE,
                                          __HIP_MEMORY_SCOPE_AGENT);
     uint16_t consumed_slots = sq_tail - sq.head;
