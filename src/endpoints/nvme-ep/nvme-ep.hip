@@ -4405,10 +4405,15 @@ __host__ hipError_t run(XioEndpointConfig* config) {
   // ---- Sanity check: did the drive actually complete the requested I/O? ----
   // The device-side loop stops on the first bad CQE and unwinds without any
   // host-visible error, so a run that submitted nothing (or stopped after one
-  // batch) used to be indistinguishable from success. Only the forced
-  // less-timing path counts CQEs per queue; the full-timing path records into
-  // endTimes instead and leaves count at zero.
-  if (result == hipSuccess && forcedLessTiming &&
+  // batch) used to be indistinguishable from success. Every less-timing run
+  // counts CQEs per queue, whether the caller asked for less-timing or it was
+  // forced; the full-timing path records into endTimes instead and leaves
+  // count at zero. The serial KV kernels do not count, so a KV run is checked
+  // only when its batch forced less-timing. A run the caller stopped is short
+  // by design.
+  if (result == hipSuccess &&
+      (forcedLessTiming || (useLessTiming && !kvMode)) &&
+      !(config->stopRequested != nullptr && *config->stopRequested) &&
       !nvmeConfig->ioParams.infiniteMode) {
     unsigned long long expected = static_cast<unsigned long long>(numLanes) *
                                   static_cast<unsigned long long>(
