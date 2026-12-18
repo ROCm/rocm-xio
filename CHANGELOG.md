@@ -27,6 +27,11 @@
   waits on a flag in one does not hold back the others; the channels of a pair
   share its SDMA engine. In Python, `create_host_queue` takes `num_channels`
   and returns the highest channel index, and `get_host_channel_count` is new.
+- Code coverage of `src/`, as two badges in `README.md`. `-DXIO_COVERAGE=ON`
+  instruments host code for `llvm-cov`; `scripts/test/coverage-unit.sh` builds
+  with it, runs the tests that need no hardware and exports their line
+  coverage, and `scripts/test/coverage-summary.py` merges that with what the
+  micro tests measure of host code and, on the emulated GPU, of device code.
 
 ### Changed
 

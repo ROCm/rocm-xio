@@ -1406,3 +1406,12 @@ td
 writeIo
 fio's
 kmod's
+
+# ===== Code coverage =====
+cov
+ctors
+initializer
+lcov
+libopenmpi
+openmpi
+profdata

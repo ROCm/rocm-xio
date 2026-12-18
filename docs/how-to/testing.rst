@@ -144,6 +144,9 @@ These run in CI without hardware:
   with the node query faked
 - ``test-script-*`` -- ``bash -n`` syntax checks for build, test,
   udev, and DKMS helper scripts
+- ``test-coverage-summary`` -- the self-test of
+  ``scripts/test/coverage-summary.py``: lcov files it makes up, merged and
+  counted
 
 System tests
 ------------
@@ -517,6 +520,63 @@ The GitHub Actions workflows run tests as follows:
 
 Hardware and sweep tests are not run in CI -- they require physical
 NIC and GPU hardware.
+
+Code coverage
+=============
+
+``README.md`` has two coverage badges, both of the library, ``src/``, and both
+made on ``main`` by ``.github/workflows/coverage.yml``, which writes them to the
+branch ``badges``. They are different measures.
+
+**Coverage** is of host code: of the lines the compiler instrumented, those a
+test ran. Code no test runs counts against it, so the paths that need an NVMe
+drive, an RDMA NIC or SDMA hardware keep it low. Two sets of tests add to it:
+
+- The tests that need no hardware. ``scripts/test/coverage-unit.sh`` builds a
+  tree with ``-DXIO_COVERAGE=ON``, runs them and writes
+  ``build-coverage/coverage/unit.lcov`` and ``unit.txt``.
+- The micro tests, built with ``-DXIO_MICRO_COVERAGE=ON``, which write
+  ``build-micro/results/coverage/host.lcov``.
+
+**GPU coverage** is of device code, from the micro tests on the emulated GPU:
+of the lines a test kernel has in its line table, those that ran. The badge
+gives that number of lines beside the percentage, because it is small: a
+``__device__`` function that no test kernel uses has no code, and is absent
+rather than uncovered. ``tests/micro/README.md`` describes how it is measured.
+
+``scripts/test/coverage-summary.py`` merges the lcov files into both figures,
+with a table by directory:
+
+.. code-block:: bash
+
+   scripts/test/coverage-unit.sh
+   scripts/test/coverage-summary.py \
+     --host build-coverage/coverage/unit.lcov \
+     --host build-micro/results/coverage/host.lcov \
+     --gpu build-micro/results/coverage/gpu.lcov
+
+``coverage-unit.sh`` needs two things of the toolchain:
+
+- A clang that can instrument the host code of a HIP source built with
+  ``-fgpu-rdc``. The one of ROCm 7.2 can. The one of ROCm 10.2 cannot: it stops
+  at a source that has a static initializer, with "unknown special variable
+  with appending linkage: llvm.global_ctors", and the configure step says so.
+- An ``llvm-profdata`` and ``llvm-cov`` that read that clang's profiles. ROCm
+  7.2 ships neither; Ubuntu's ``llvm-20`` reads its profiles, and the script
+  takes the first pair it finds that does.
+
+CI runs it in the ``rocm/dev-ubuntu-24.04:7.2`` container, which is also the way
+to run it on a machine whose ROCm cannot. The files it leaves,
+``build-coverage`` among them, are root's:
+
+.. code-block:: bash
+
+   docker run --rm --user root -v "$PWD:/w" -w /w \
+     rocm/dev-ubuntu-24.04:7.2 bash -c '
+       apt-get update &&
+       apt-get install -y cmake curl libcli11-dev libdrm-dev \
+         libopenmpi-dev openmpi-bin llvm-20 &&
+       scripts/test/coverage-unit.sh -DOFFLOAD_ARCH=gfx942:xnack+'
 
 Micro tests on an emulated GPU
 ==============================

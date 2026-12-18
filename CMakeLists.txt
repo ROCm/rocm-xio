@@ -268,6 +268,53 @@ setup_code_generation(
 option(XIO_DOORBELL_FENCE_AGGRESSIVE
   "Use aggressive ISA fencing for doorbell writes" OFF)
 
+# Source-based coverage of host code (llvm-cov), for
+# scripts/test/coverage-unit.sh. Device code has no profile runtime to link
+# against, so only the host side of a HIP source is instrumented; line
+# coverage of device code comes from the micro tests (tests/micro).
+option(XIO_COVERAGE "Instrument host code for llvm-cov" OFF)
+if(XIO_COVERAGE)
+  # Some compilers cannot do it for a source that is built with -fgpu-rdc,
+  # as all of them here are, and has a static initializer: say so now, not
+  # at the third source of the library.
+  include(CheckSourceCompiles)
+  set(_xio_cov_saved_flags "${CMAKE_REQUIRED_FLAGS}")
+  set(_xio_cov_saved_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+  set(CMAKE_REQUIRED_FLAGS
+    "-fgpu-rdc -Xarch_host -fprofile-instr-generate")
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  check_source_compiles(HIP "
+    #include <hip/hip_runtime.h>
+    #include <string>
+    static std::string name = std::string(\"a\") + \"b\";
+    __global__ void kernel(int* p) { p[0] = 1; }
+    int host(int x) { return x > 1 ? (int)name.size() : x; }
+    " XIO_COVERAGE_COMPILES)
+  set(CMAKE_REQUIRED_FLAGS "${_xio_cov_saved_flags}")
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_xio_cov_saved_type}")
+  if(NOT XIO_COVERAGE_COMPILES)
+    message(FATAL_ERROR
+      "XIO_COVERAGE: ${CMAKE_HIP_COMPILER} cannot instrument the host code "
+      "of a HIP source built with -fgpu-rdc (it fails with \"unknown special "
+      "variable with appending linkage: llvm.global_ctors\"). The clang of "
+      "ROCm 7.2 can; the one of ROCm 10.2 cannot. See "
+      "docs/how-to/testing.rst.")
+  endif()
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -fprofile-instr-generate>"
+    "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -fcoverage-mapping>")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:CXX>:-fprofile-instr-generate>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-fcoverage-mapping>")
+  else()
+    message(WARNING
+      "XIO_COVERAGE: the C++ compiler is not clang, so only HIP sources "
+      "are measured. Set CMAKE_CXX_COMPILER to ROCm's clang++.")
+  endif()
+  add_link_options(-fprofile-instr-generate)
+endif()
+
 # GDA provider options for RDMA endpoint
 option(GDA_BNXT "Build BNXT (Broadcom Thor 2) RDMA provider" ON)
 option(GDA_MLX5 "Build MLX5 (Mellanox ConnectX) RDMA provider" OFF)
