@@ -5309,8 +5309,9 @@ __host__ int createQueue(const char* nvme_device,
   // VID=0x4e58) cannot use dma_alloc_coherent-backed memory for GPU queues
   // because the rocjitsu GPU emulator does not map that memory correctly via
   // hipHostGetDevicePointer -- writes from the GPU kernel go to the wrong
-  // physical location, so SPDK reads zeros from the SQ.  Use hipHostMalloc
-  // (setupQueueForGpu) instead, which the rocjitsu GPU can write through.
+  // physical location, so SPDK reads zeros from the SQ.  Use setupQueueForGpu
+  // instead, which takes a multi-page queue from a transparent huge page: that
+  // is contiguous, as PC=1 below claims, and the GPU can write through it.
   if (cqr && sq_multi_page && !is_emulated) {
     ROCXIO_LOG_INFO("CQR=1: using contiguous DMA for "
                     "submission queue (%zu bytes)\n",
@@ -5329,8 +5330,16 @@ __host__ int createQueue(const char* nvme_device,
     ret = setupQueueForGpu(sq_size_bytes, sq_is_device, nvme_bdf,
                            kernel_module_device, is_emulated,
                            "submission queue", &sq_setup);
-    if (ret < 0)
+    if (ret < 0) {
+      if (is_emulated && sq_multi_page) {
+        size_t max_sq = NVME_PAGE_SIZE / NVME_EP_SQE_SIZE;
+        ROCXIO_LOG_ERROR("No contiguous memory for the "
+                         "SQ. Try --queue-length %zu or "
+                         "smaller.\n",
+                         max_sq);
+      }
       goto cleanup;
+    }
   }
 
   if (cqr && cq_multi_page && !is_emulated) {
@@ -5354,6 +5363,13 @@ __host__ int createQueue(const char* nvme_device,
                            kernel_module_device, is_emulated,
                            "completion queue", &cq_setup);
     if (ret < 0) {
+      if (is_emulated && cq_multi_page) {
+        size_t max_cq = NVME_PAGE_SIZE / NVME_EP_CQE_SIZE;
+        ROCXIO_LOG_ERROR("No contiguous memory for the "
+                         "CQ. Try --queue-length %zu or "
+                         "smaller.\n",
+                         max_cq);
+      }
       freeQueueSetup(&sq_setup, sq_is_device, "submission queue",
                      sq_size_bytes);
       goto cleanup;
