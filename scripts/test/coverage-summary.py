@@ -6,21 +6,35 @@
 
   scripts/test/coverage-summary.py \\
       --host build-coverage/coverage/unit.lcov \\
-      --host build-micro/results/coverage/host.lcov \\
+      --host-hits build-micro/results/coverage/host.lcov \\
       --gpu build-micro/results/coverage/gpu.lcov \\
       [--min-host PCT] [--min-gpu PCT]
       [--markdown FILE] [--badges DIR] [--json FILE]
 
---host  lcov of host code: scripts/test/coverage-unit.sh writes one from
-        the tests that need no hardware, and the micro tests another
-        (tests/micro). A line is covered when any of the files says it ran.
---gpu   lcov of device code, from the micro tests' GPU line coverage.
+--host       lcov of host code from scripts/test/coverage-gcov.py: the
+             tests that need no hardware (scripts/test/coverage-unit.sh)
+             and each lane of the VM tests write one. These say which
+             lines there are. A line is covered when any file says it ran.
+--host-hits  lcov of host code that was measured another way, as the
+             micro tests' is (tests/micro): by clang's source-based
+             coverage, which counts more of a function's lines as lines.
+             A line of it counts only where a --host file has that line,
+             as one that ran; so it adds to what is covered and not to
+             what there is to cover.
+--gpu        lcov of device code, from tests/micro/rocjitsu/gpu-line-cov.py:
+             the micro tests write one, and so does each lane of the VM
+             tests that runs kernels.
 
 Only files under --only (default: src/) count: the tests' own code is not
-the library's. The two figures are not alike. Host code is every line the
-compiler instrumented, run or not. Device code is every line a kernel of
-the micro tests has in its line table: a __device__ function that no test
-kernel uses has no code, and so is absent rather than uncovered.
+the library's. Of those, the paths listed in --exclude-from (default:
+coverage-exclude.txt beside this script) are left out, which is code no
+test without its hardware can run; --all counts them too.
+
+The two figures are not alike. Host code is every line with code in an
+object of a coverage build, run or not. Device code is every line a kernel
+has in its line table, for the kernels of the programs that were measured:
+a __device__ function that none of them uses has no code, and so is
+absent rather than uncovered.
 
 --min-host  fail when the host figure is below this percentage
 --min-gpu   the same for the device figure. A floor is set a little under
@@ -41,9 +55,21 @@ import tempfile
 from pathlib import Path
 
 
-def read_lcov(path, strip, only, lines):
+def read_exclusions(path):
+    """The paths a file of exclusions lists: one to a line, with # comments
+    and blank lines between them."""
+    out = []
+    for raw in Path(path).read_text().splitlines():
+        entry = raw.split("#", 1)[0].strip()
+        if entry:
+            out.append(entry)
+    return out
+
+
+def read_lcov(path, strip, only, lines, exclude=()):
     """Add the DA records of an lcov file to lines: {file: {line: count}},
-    for the files under `only` once a prefix of `strip` is taken off."""
+    for the files under `only`, and under none of `exclude`, once a prefix
+    of `strip` is taken off."""
     name = None
     for raw in Path(path).read_text().splitlines():
         if raw.startswith("SF:"):
@@ -52,7 +78,8 @@ def read_lcov(path, strip, only, lines):
                 if name.startswith(prefix):
                     name = name[len(prefix):]
                     break
-            if not name.startswith(only):
+            if not name.startswith(only) or \
+                    any(name.startswith(prefix) for prefix in exclude):
                 name = None
         elif raw.startswith("DA:") and name is not None:
             line, count = raw[3:].split(",")[:2]
@@ -114,18 +141,23 @@ def table(fig):
     return md
 
 
-def markdown(host, gpu, only):
+def markdown(host, gpu, only, exclude=()):
     md = ["## Code coverage", ""]
+    if exclude:
+        md += ["Left out, as code no test without its hardware can run: "
+               + ", ".join(f"`{prefix}`" for prefix in exclude) + ".", ""]
     if host:
         md += [f"### Host code of `{only}`: {percent(host):.1f}%", "",
-               "Lines the compiler instrumented, and those a test ran.", ""]
+               "Lines with code in an object of a coverage build, and "
+               "those a test ran.", ""]
         md += table(host) + [""]
     if gpu:
         md += [f"### Device code of `{only}`: {percent(gpu):.1f}% "
                f"of {gpu['lines']} lines", "",
-               "Lines a kernel of the micro tests has in its line table, "
-               "and those that ran on the emulated GPU. A `__device__` "
-               "function no test kernel uses is not counted.", ""]
+               "Lines the kernels of the measured programs have in their "
+               "line tables, and those that ran on the emulated GPU. A "
+               "`__device__` function none of those kernels uses is not "
+               "counted.", ""]
         md += table(gpu) + [""]
     return "\n".join(md)
 
@@ -138,12 +170,23 @@ def below_floor(name, fig, floor):
             f"is {percent(fig):.1f}%, below the floor of {floor:g}%")
 
 
-def summarize(host_files, gpu_files, strip, only):
+def summarize(host_files, gpu_files, strip, only, hits_files=(),
+              exclude=()):
     out = []
     for files in (host_files, gpu_files):
         lines = {}
         for path in files:
-            read_lcov(path, strip, only, lines)
+            read_lcov(path, strip, only, lines, exclude)
+        if files is host_files:
+            # Hits only: on the lines the files above have.
+            hits = {}
+            for path in hits_files:
+                read_lcov(path, strip, only, hits, exclude)
+            for name, per_file in hits.items():
+                known = lines.get(name, {})
+                for line, count in per_file.items():
+                    if line in known:
+                        known[line] += count
         out.append(figures(lines) if lines else None)
     return out
 
@@ -175,6 +218,24 @@ def self_test():
         assert "50.0% of 2 lines" in text, text
         none, _ = summarize([], [tmp / "g.lcov"], ["/src/"], "src/")
         assert none is None
+        # Hits only: a line the --host files do not have is not a line,
+        # and one that did not run takes nothing away.
+        (tmp / "h.lcov").write_text(
+            "SF:/src/src/common/a.cpp\nDA:1,0\nDA:3,2\nDA:5,9\n"
+            "end_of_record\nSF:/src/src/common/new.cpp\nDA:1,1\n"
+            "end_of_record\n")
+        more, _ = summarize([tmp / "a.lcov", tmp / "b.lcov"], [], ["/src/"],
+                            "src/", [tmp / "h.lcov"])
+        assert more["lines"] == 5 and more["covered"] == 4, more
+        (tmp / "x.txt").write_text(
+            "# why\n\nsrc/endpoints/nvme-ep/  # and why\n")
+        exclude = read_exclusions(tmp / "x.txt")
+        assert exclude == ["src/endpoints/nvme-ep/"], exclude
+        less, _ = summarize([tmp / "a.lcov", tmp / "b.lcov"], [], ["/src/"],
+                            "src/", exclude=exclude)
+        assert less["lines"] == 4 and less["covered"] == 2, less
+        assert "Left out" in markdown(less, None, "src/", exclude)
+        assert "Left out" not in text
         assert below_floor("Host", host, 60.0) is None
         assert below_floor("Host", host, None) is None
         assert below_floor("Host", None, 60.0) is None
@@ -187,12 +248,19 @@ def main():
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--host", action="append", default=[], metavar="LCOV")
+    p.add_argument("--host-hits", action="append", default=[],
+                   metavar="LCOV")
     p.add_argument("--gpu", action="append", default=[], metavar="LCOV")
     p.add_argument("--strip", action="append", metavar="PREFIX",
                    help="take this off the front of a file's path; "
                         "default: /src/, where the micro tests mount the "
                         "repository")
     p.add_argument("--only", default="src/", metavar="PREFIX")
+    p.add_argument("--exclude-from", metavar="FILE",
+                   default=str(Path(__file__).with_name(
+                       "coverage-exclude.txt")))
+    p.add_argument("--all", action="store_true",
+                   help="count the files --exclude-from leaves out too")
     p.add_argument("--min-host", type=float, metavar="PCT")
     p.add_argument("--min-gpu", type=float, metavar="PCT")
     p.add_argument("--markdown", metavar="FILE")
@@ -205,17 +273,22 @@ def main():
         return 0
     if not a.host and not a.gpu:
         p.error("give --host or --gpu")
-    for path in a.host + a.gpu:
+    if a.host_hits and not a.host:
+        p.error("--host-hits adds to the lines of --host: give that too")
+    for path in a.host + a.host_hits + a.gpu + (
+            [] if a.all else [a.exclude_from]):
         if not Path(path).is_file():
             print(f"coverage-summary: {path} is not there", file=sys.stderr)
             return 1
-    host, gpu = summarize(a.host, a.gpu, a.strip or ["/src/"], a.only)
+    exclude = [] if a.all else read_exclusions(a.exclude_from)
+    host, gpu = summarize(a.host, a.gpu, a.strip or ["/src/"], a.only,
+                          a.host_hits, exclude)
     if a.host and not host or a.gpu and not gpu:
         print(f"coverage-summary: no file under {a.only} in the lcov given",
               file=sys.stderr)
         return 1
 
-    text = markdown(host, gpu, a.only)
+    text = markdown(host, gpu, a.only, exclude)
     print(text)
     if a.markdown:
         with open(a.markdown, "a") as f:
@@ -240,7 +313,8 @@ def main():
                 percent(gpu))) + "\n")
     if a.json:
         Path(a.json).write_text(json.dumps(
-            {"only": a.only, "host": host, "gpu": gpu}, indent=1) + "\n")
+            {"only": a.only, "excluded": exclude, "host": host, "gpu": gpu},
+            indent=1) + "\n")
     return 0
 
 
