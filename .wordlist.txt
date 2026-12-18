@@ -1407,7 +1407,15 @@ writeIo
 fio's
 kmod's
 
-# ===== Code coverage =====
+# ===== Code coverage and sanitizers =====
+AddressSanitizer
+LeakSanitizer
+ThreadSanitizer
+UndefinedBehaviorSanitizer
+XIOClangCompilerOptions
+XIOCompilerOptions
+XIOGNUCompilerOptions
+asan
 cov
 ctors
 initializer
@@ -1415,3 +1423,7 @@ lcov
 libopenmpi
 openmpi
 profdata
+sanitizer
+seccomp
+suppressions
+tsan

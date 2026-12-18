@@ -540,7 +540,7 @@ test ran. Code no test runs counts against it, so the paths that need an NVMe
 drive, an RDMA NIC or SDMA hardware keep it low. Two sets of tests add to it:
 
 - The tests that need no hardware. ``scripts/test/coverage-unit.sh`` builds a
-  tree with ``-DXIO_COVERAGE=ON``, runs them and writes
+  tree with ``-DXIO_USE_CODE_COVERAGE=ON``, runs them and writes
   ``build-coverage/coverage/unit.lcov`` and ``unit.txt``.
 - The micro tests, built with ``-DXIO_MICRO_COVERAGE=ON``, which write
   ``build-micro/results/coverage/host.lcov``.
@@ -561,6 +561,23 @@ with a table by directory:
      --host build-coverage/coverage/unit.lcov \
      --host build-micro/results/coverage/host.lcov \
      --gpu build-micro/results/coverage/gpu.lcov
+
+A pull request fails when a figure is under its floor, which is set a little
+under what is measured so that the figure cannot slide. Raise a floor as tests
+are added:
+
+==================================  =====  =========  ===================
+Figure                              Floor  Measured   Checked by
+==================================  =====  =========  ===================
+Host lines, tests without hardware  15%    15.6%      ``coverage.yml``
+Device lines, micro tests           85%    92.3%      ``test-micro.yml``
+==================================  =====  =========  ===================
+
+The measured figures are of 2026-12-18. About 490 more host lines that no test
+runs, or seven more device lines, would bring a figure under its floor: the
+answer is a test for them, with the hardware faked where it has to be, as
+``test-rdma-psn`` and ``test-ibv-wrapper-dmabuf`` do. The Coverage badge adds
+the host lines the micro tests run, and so reads higher than the first row.
 
 ``coverage-unit.sh`` needs two things of the toolchain:
 
@@ -584,6 +601,50 @@ to run it on a machine whose ROCm cannot. The files it leaves,
        apt-get install -y cmake curl libcli11-dev libdrm-dev \
          libopenmpi-dev openmpi-bin llvm-20 &&
        scripts/test/coverage-unit.sh -DOFFLOAD_ARCH=gfx942:xnack+'
+
+Sanitizers
+==========
+
+Two CMake options build the host code for a sanitizer, with every report fatal,
+so that a test which trips one fails. Device code is not instrumented:
+
+- ``-DXIO_USE_SANITIZERS=ON`` -- AddressSanitizer, LeakSanitizer and
+  UndefinedBehaviorSanitizer
+- ``-DXIO_USE_THREAD_SANITIZER=ON`` -- ThreadSanitizer, which cannot be
+  combined with the others
+
+``ctest-no-hardware.yml`` runs the tests that need no hardware under each, in
+the ``rocm/dev-ubuntu-24.04:7.2`` container. To do the same on a workstation,
+with the clang of ROCm for every language so that one sanitizer runtime is
+linked:
+
+.. code-block:: bash
+
+   cmake -S . -B build-asan -DBUILD_TESTING=ON \
+     -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
+     -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+     -DXIO_USE_SANITIZERS=ON
+   cmake --build build-asan -j "$(nproc)"
+   TSAN_OPTIONS="suppressions=$PWD/tests/sanitizers/tsan.supp" \
+     ctest --test-dir build-asan \
+       --label-exclude 'hardware|system|integration' \
+       --resource-spec-file "$PWD/build-asan/ctest-resources.json"
+
+Three things to know:
+
+- The ``integration`` tests are left out. They build the examples against an
+  installed library, and an example does not link the sanitizer runtime.
+- ``tests/sanitizers/tsan.supp`` lists the data races ThreadSanitizer is run
+  past, and why. Today that is test-ep in emulation mode, whose kernel and
+  responder are two host threads sharing queues with no atomics and no lock.
+- In a container, ThreadSanitizer needs ``--security-opt seccomp=unconfined``:
+  it starts its program again with address space layout randomization off,
+  which the default seccomp profile refuses.
+
+``-DXIO_STRICT_WARNINGS=ON`` compiles with the warning sets of
+``cmake/XIOClangCompilerOptions.cmake`` and
+``cmake/XIOGNUCompilerOptions.cmake``. It is off by default because the tree
+does not meet them yet: ``cmake/XIOCompilerOptions.cmake`` has the count.
 
 Micro tests on an emulated GPU
 ==============================
