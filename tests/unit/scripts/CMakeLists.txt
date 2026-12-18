@@ -66,6 +66,9 @@ xio_add_bash_syntax_test(
   test-script-setup-rdma-loopback
   ${CMAKE_SOURCE_DIR}/scripts/test/setup-rdma-loopback.sh)
 xio_add_bash_syntax_test(
+  test-script-coverage-unit
+  ${CMAKE_SOURCE_DIR}/scripts/test/coverage-unit.sh)
+xio_add_bash_syntax_test(
   test-script-run-nvme-smoke-test
   ${CMAKE_SOURCE_DIR}/tests/system/nvme-ep/run-nvme-smoke-test.sh)
 xio_add_bash_syntax_test(
@@ -92,6 +95,17 @@ xio_add_bash_syntax_test(
 xio_add_bash_syntax_test(
   test-script-dkms-common
   ${CMAKE_SOURCE_DIR}/kernel/dkms-common.sh)
+
+# The merge of lcov files into the coverage figures, on files it makes up.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+  add_test(NAME test-coverage-summary
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_SOURCE_DIR}/scripts/test/coverage-summary.py --self-test)
+  set_tests_properties(test-coverage-summary PROPERTIES
+    LABELS "unit;scripts"
+    TIMEOUT 30)
+endif()
 
 xio_add_bash_unit_test(
   test-rocm-xio-check

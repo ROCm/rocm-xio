@@ -4,11 +4,12 @@ SPDX-License-Identifier: MIT -->
 
 # rocjitsu patches for the micro tests
 
-Line coverage of GPU device code needs two things the pinned rocjitsu
+Line coverage of GPU device code needs two things the CI's rocjitsu image
 (`c1beef0`) does not have: a record of which instructions of a kernel ran, and
 execution plugins in the mode that serves a micro VM. This directory carries
 both as patches, a script that builds a rocjitsu image with them, and the tool
-that turns the record into source-line coverage.
+that turns the record into source-line coverage. The image the micro tests run
+is the one that script builds.
 
 | File                                              | What                 |
 | ------------------------------------------------- | -------------------- |
@@ -67,22 +68,28 @@ tests/micro/rocjitsu/build-image.sh \
 it with `git archive`, so the checkout is not touched. `-c` is the image to
 compile in: any image with the ROCm compiler, cmake, ninja, ccache and patch,
 such as the guest image the micro tests already use as their toolchain. The
-result is `xio-micro-rocjitsu-cov:c1beef0` (`-t` names another tag): the pinned
-rocjitsu image with `/usr/local/bin/rocjitsu` replaced by the patched build and
+result is the CI's rocjitsu image (`rocjitsu-base` of `xio-micro images`) with
+`/usr/local/bin/rocjitsu` replaced by the patched build and
 `librocjitsu_plugin_pc-coverage.so` added to `/usr/local/lib`, followed by
 `ldconfig`. Everything else in the image, `librocjitsu.so` and the plugins it
-shipped with included, is the pinned build. A first build takes about three
+shipped with included, is that image's build. A first build takes about three
 minutes on 32 cores and needs the network for rocjitsu's own dependencies; later
 ones reuse the build tree under `-w`.
 
 The rebuilt binary reports `git revision: unknown`: it is built from an export,
 and it is no longer exactly `c1beef0`.
 
-Use it in place of the pinned image:
+The image is named as `xio-micro` is pinned to it (`rocjitsu` of `xio-micro
+images`; `-t` names another), so a build is what the tests then run, with no
+option. CI pulls that name, so after a change to a patch or to the base image:
+give the pin in `xio-micro` a new tag, build, and push it.
 
 ```bash
-tests/micro/xio-micro all --rocjitsu-image xio-micro-rocjitsu-cov:c1beef0 ...
+docker push "$(tests/micro/xio-micro images | sed -n 's/^rocjitsu=//p')"
 ```
+
+A new package on GHCR is private until its visibility is changed, and CI can
+only pull a public one.
 
 ## From records to lines
 

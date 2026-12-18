@@ -144,6 +144,9 @@ These run in CI without hardware:
   with the node query faked
 - ``test-script-*`` -- ``bash -n`` syntax checks for build, test,
   udev, and DKMS helper scripts
+- ``test-coverage-summary`` -- the self-test of
+  ``scripts/test/coverage-summary.py``: lcov files it makes up, merged and
+  counted
 - ``test-fetch-nvme-headers`` -- the NVMe header fetch, with a synthetic kernel
   tree and a stub ``curl``: headers copied from a tree, a download, and that a
   failed fetch leaves no file behind
@@ -524,6 +527,133 @@ The GitHub Actions workflows run tests as follows:
 
 Hardware and sweep tests are not run in CI -- they require physical
 NIC and GPU hardware.
+
+Code coverage
+=============
+
+``README.md`` has two coverage badges, both of the library, ``src/``, and both
+made on ``main`` by ``.github/workflows/coverage.yml``, which writes them to the
+branch ``badges``. They are different measures.
+
+**Coverage** is of host code: of the lines the compiler instrumented, those a
+test ran. Code no test runs counts against it, so the paths that need an NVMe
+drive, an RDMA NIC or SDMA hardware keep it low. Two sets of tests add to it:
+
+- The tests that need no hardware. ``scripts/test/coverage-unit.sh`` builds a
+  tree with ``-DXIO_USE_CODE_COVERAGE=ON``, runs them and writes
+  ``build-coverage/coverage/unit.lcov`` and ``unit.txt``.
+- The micro tests, built with ``-DXIO_MICRO_COVERAGE=ON``, which write
+  ``build-micro/results/coverage/host.lcov``.
+
+**GPU coverage** is of device code, from the micro tests on the emulated GPU:
+of the lines a test kernel has in its line table, those that ran. The badge
+gives that number of lines beside the percentage, because it is small: a
+``__device__`` function that no test kernel uses has no code, and is absent
+rather than uncovered. ``tests/micro/README.md`` describes how it is measured.
+
+``scripts/test/coverage-summary.py`` merges the lcov files into both figures,
+with a table by directory:
+
+.. code-block:: bash
+
+   scripts/test/coverage-unit.sh
+   scripts/test/coverage-summary.py \
+     --host build-coverage/coverage/unit.lcov \
+     --host build-micro/results/coverage/host.lcov \
+     --gpu build-micro/results/coverage/gpu.lcov
+
+A pull request fails when a figure is under its floor, which is set a little
+under what is measured so that the figure cannot slide. Raise a floor as tests
+are added:
+
+==================================  =====  =========  ===================
+Figure                              Floor  Measured   Checked by
+==================================  =====  =========  ===================
+Host lines, tests without hardware  15%    15.6%      ``coverage.yml``
+Device lines, micro tests           85%    92.3%      ``test-micro.yml``
+==================================  =====  =========  ===================
+
+The measured figures are of 2026-12-18. About 490 more host lines that no test
+runs, or seven more device lines, would bring a figure under its floor: the
+answer is a test for them, with the hardware faked where it has to be, as
+``test-rdma-psn`` and ``test-ibv-wrapper-dmabuf`` do. The Coverage badge adds
+the host lines the micro tests run, and so reads higher than the first row.
+
+``coverage-unit.sh`` needs two things of the toolchain:
+
+- A clang that can instrument the host code of a HIP source built with
+  ``-fgpu-rdc``. The one of ROCm 7.2 can. The one of ROCm 10.2 cannot: it stops
+  at a source that has a static initializer, with "unknown special variable
+  with appending linkage: llvm.global_ctors", and the configure step says so.
+- An ``llvm-profdata`` and ``llvm-cov`` that read that clang's profiles. ROCm
+  7.2 ships neither; Ubuntu's ``llvm-20`` reads its profiles, and the script
+  takes the first pair it finds that does.
+
+CI runs it in the ``rocm/dev-ubuntu-24.04:7.2`` container, which is also the way
+to run it on a machine whose ROCm cannot. The files it leaves,
+``build-coverage`` among them, are root's:
+
+.. code-block:: bash
+
+   docker run --rm --user root -v "$PWD:/w" -w /w \
+     rocm/dev-ubuntu-24.04:7.2 bash -c '
+       apt-get update &&
+       apt-get install -y cmake curl libcli11-dev libdrm-dev \
+         libopenmpi-dev openmpi-bin llvm-20 &&
+       scripts/test/coverage-unit.sh -DOFFLOAD_ARCH=gfx942:xnack+'
+
+Sanitizers
+==========
+
+Two CMake options build the host code for a sanitizer, with every report fatal,
+so that a test which trips one fails. Device code is not instrumented:
+
+- ``-DXIO_USE_SANITIZERS=ON`` -- AddressSanitizer, LeakSanitizer and
+  UndefinedBehaviorSanitizer
+- ``-DXIO_USE_THREAD_SANITIZER=ON`` -- ThreadSanitizer, which cannot be
+  combined with the others
+
+``ctest-no-hardware.yml`` runs the tests that need no hardware under each, in
+the ``rocm/dev-ubuntu-24.04:7.2`` container. To do the same on a workstation,
+with the clang of ROCm for every language so that one sanitizer runtime is
+linked:
+
+.. code-block:: bash
+
+   cmake -S . -B build-asan -DBUILD_TESTING=ON \
+     -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
+     -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+     -DXIO_USE_SANITIZERS=ON
+   cmake --build build-asan -j "$(nproc)"
+   TSAN_OPTIONS="suppressions=$PWD/tests/sanitizers/tsan.supp" \
+     ctest --test-dir build-asan \
+       --label-exclude 'hardware|system|integration' \
+       --resource-spec-file "$PWD/build-asan/ctest-resources.json"
+
+Four things to know:
+
+- The ``integration`` tests are left out. They build the examples against an
+  installed library, and an example does not link the sanitizer runtime.
+- ``tests/sanitizers/tsan.supp`` lists the data races ThreadSanitizer is run
+  past, and why. Today that is test-ep in emulation mode, whose kernel and
+  responder are two host threads sharing queues with no atomics and no lock.
+- ThreadSanitizer keeps its bookkeeping at fixed addresses, which the 32 bits
+  of mmap randomization Ubuntu 24.04 ships with (``vm.mmap_rnd_bits``) can put
+  the program in the way of. It then starts the program again with
+  randomization off. In a container that fails with "unable to disable ASLR",
+  because the default seccomp profile of Docker refuses the ``personality()``
+  call; run the container with ``--security-opt seccomp=unconfined``, or set
+  ``vm.mmap_rnd_bits`` to 28 on its host. GitHub's runners have 28, so the CI
+  leg needs neither.
+- CI has no GPU. On a machine that has one, some of the tests that use it
+  fail under the sanitizers for reasons inside the ROCm runtime: it leaks at
+  exit, it has a data race of its own, and its AddressSanitizer runtime
+  crashes when the HIP runtime allocates device memory. Seen with ROCm 10.2.
+
+``-DXIO_STRICT_WARNINGS=ON`` compiles with the warning sets of
+``cmake/XIOClangCompilerOptions.cmake`` and
+``cmake/XIOGNUCompilerOptions.cmake``. It is off by default because the tree
+does not meet them yet: ``cmake/XIOCompilerOptions.cmake`` has the count.
 
 Micro tests on an emulated GPU
 ==============================

@@ -1,0 +1,310 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# Code coverage of the library, src/, and the badges in README.md that
+# show it.
+#
+# The unit job builds with -DXIO_USE_CODE_COVERAGE=ON, runs the tests that
+# need no hardware and exports their line coverage
+# (scripts/test/coverage-unit.sh). It fails when that is below
+# MIN_UNIT_LINE_COVERAGE, a floor a little under what is measured, so that
+# the figure cannot slide: raise it as tests are added. test-micro.yml has
+# the floor for device code.
+#
+# On main, the summary job merges it with what the micro tests measured
+# (test-micro.yml: host code of what they link, and device code on the
+# emulated GPU), and the badges job writes the two figures to the branch
+# `badges`, as files shields.io reads. Nothing is published unless the
+# unit job passed, so a badge keeps the last figures that met the floor.
+# docs/how-to/testing.rst says what the figures mean.
+
+name: coverage
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+      - 'feat/**'
+    paths:
+      - '**.hip'
+      - '**.cpp'
+      - '**.c'
+      - '**.h'
+      - '**.hpp'
+      - '**.cc'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'tests/**'
+      - 'scripts/test/coverage-*'
+      - '.github/workflows/coverage.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - '**.hip'
+      - '**.cpp'
+      - '**.c'
+      - '**.h'
+      - '**.hpp'
+      - '**.cc'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'tests/**'
+      - 'scripts/test/coverage-*'
+      - '.github/workflows/coverage.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Not on main: a run there is what the badges are made from.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Host lines of src/ that the tests that need no hardware run: 15.6% on
+  # 2026-12-18, 1869 of 11966. About 490 more lines that no test runs
+  # would bring it under 15%.
+  MIN_UNIT_LINE_COVERAGE: 15
+
+jobs:
+  unit:
+    name: Coverage of the tests that need no hardware
+    runs-on: ubuntu-latest
+    container:
+      image: rocm/dev-ubuntu-24.04:7.2
+      options: --user root
+    env:
+      LD_LIBRARY_PATH: /opt/rocm/lib:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # llvm-20 for llvm-profdata and llvm-cov: this ROCm ships neither,
+      # and Ubuntu's read the profiles its clang writes. The script takes
+      # the first pair that does.
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y \
+            cmake \
+            curl \
+            libcli11-dev \
+            libdrm-dev \
+            libopenmpi-dev \
+            llvm-20 \
+            openmpi-bin
+
+      - name: Build, run the tests and export the coverage
+        run: scripts/test/coverage-unit.sh -DOFFLOAD_ARCH=gfx942:xnack+
+        env:
+          CLANGXX: /opt/rocm/llvm/bin/clang++
+
+      # Kept before the floor is checked, so that a run under it still
+      # leaves what it measured.
+      - name: Keep the coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-unit
+          path: |
+            build-coverage/coverage/unit.lcov
+            build-coverage/coverage/unit.txt
+
+      - name: Summarize and check the floor
+        run: |
+          python3 scripts/test/coverage-summary.py \
+            --host build-coverage/coverage/unit.lcov \
+            --min-host "$MIN_UNIT_LINE_COVERAGE" \
+            --markdown "$GITHUB_STEP_SUMMARY"
+
+  # The figures of main, as the files the badges are drawn from. It can
+  # read and nothing more: the job that can write runs none of the
+  # repository's code.
+  summary:
+    name: Coverage of main
+    needs: unit
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # the runs and the artifacts of test-micro
+    outputs:
+      publish: ${{ steps.merge.outputs.publish }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the coverage of the unit tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-unit
+          path: unit
+
+      # test-micro runs for the same push when it touches what the micro
+      # tests compile, and takes longer than the unit job: wait for it, so
+      # that both halves are of this commit. Then take the last run that
+      # passed on main, which is that one or, when this push did not start
+      # one, the one before.
+      #
+      # The two halves are merged by line number, so they have to be of
+      # the same src/. A run of an older commit is used only when src/ has
+      # not changed since: test-micro runs for every push that changes it,
+      # so that is so unless the last such run failed.
+      - name: Fetch the coverage of the micro tests
+        id: micro
+        run: |
+          run=$(gh run list --workflow test-micro.yml --commit "$GITHUB_SHA" \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$run" ]; then
+            timeout 45m gh run watch "$run" --interval 30 > /dev/null || true
+          fi
+          found=$(gh run list --workflow test-micro.yml --branch main \
+            --status success --limit 1 --json databaseId,headSha \
+            --jq '.[0] | "\(.databaseId // "") \(.headSha // "")"')
+          run=${found%% *}
+          sha=${found##* }
+          if [ -z "$run" ] || ! gh run download "$run" \
+              --name test-micro-results --dir micro ||
+              [ ! -f micro/coverage/host.lcov ]; then
+            echo "::warning::No coverage from test-micro on main: the" \
+              "badges are left as they are"
+            exit 0
+          fi
+          if [ "$sha" != "$GITHUB_SHA" ]; then
+            git fetch --quiet --depth 1 origin "$sha"
+            if ! git diff --quiet FETCH_HEAD HEAD -- src; then
+              echo "::warning::The last test-micro run that passed on main" \
+                "is of ${sha}, and src/ has changed since: the badges are" \
+                "left as they are"
+              exit 0
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      # No floor here: the unit job of this run and the micro tests of
+      # this src/ each met theirs.
+      - name: Merge
+        id: merge
+        if: steps.micro.outputs.run != ''
+        run: |
+          gpu=()
+          if [ -f micro/coverage/gpu.lcov ]; then
+            gpu=(--gpu micro/coverage/gpu.lcov)
+          else
+            echo "::warning::test-micro measured no GPU line coverage"
+          fi
+          python3 scripts/test/coverage-summary.py \
+            --host unit/unit.lcov \
+            --host micro/coverage/host.lcov \
+            "${gpu[@]}" \
+            --badges badges-out \
+            --markdown "$GITHUB_STEP_SUMMARY"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the badge files
+        if: steps.merge.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-badges
+          path: badges-out/*.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # Publish the figures of main for the README's badges, which shields.io
+  # draws from the files on BADGE_BRANCH. That branch holds a single commit
+  # with only those files, replaced on every run, so it never grows and the
+  # history of main has no commit for a number. This is a job of its own so
+  # that the token that can push is never present while the repository's
+  # code runs: it only copies the summary job's files into the branch.
+  badges:
+    name: Publish the coverage badges
+    needs: summary
+    if: needs.summary.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # push to the badge branch
+    # One publish at a time. This does not order them: runs can get here
+    # out of order, which "Publish to the badge branch" deals with.
+    concurrency:
+      group: coverage-badges
+      cancel-in-progress: false
+    env:
+      # The README's badge URLs name it too.
+      BADGE_BRANCH: badges
+    steps:
+      # Outside the workspace, so that it is in no working tree.
+      - name: Fetch the badge files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-badges
+          path: ${{ runner.temp }}/coverage-badges
+
+      - name: Publish to the badge branch
+        env:
+          # The clone, fetch and push authenticate through gh's git
+          # credential helper with this token.
+          GH_TOKEN: ${{ github.token }}
+          # The clone has no trees, so git would otherwise fetch any object
+          # it lacks from origin, with all its history. Here, missing means
+          # not in the history of main, which the check below relies on.
+          GIT_NO_LAZY_FETCH: 1
+        run: |
+          set -euo pipefail
+
+          # The commits of main only, for the ancestry check below: no
+          # trees, blobs, tags, other branches or working tree. Nothing in
+          # the clone runs.
+          gh auth setup-git
+          git clone --quiet --filter=tree:0 --no-checkout --single-branch \
+            --branch main --no-tags \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "github-actions[bot]@users.noreply.github.com"
+          git config commit.gpgSign false
+
+          # Runs can get here out of order, and an old run can be run
+          # again, so a run whose commit is the published one or an
+          # ancestor of it publishes nothing. The published commit is the
+          # Source-Commit trailer of the badge branch's commit. If that is
+          # not in the history of main (main was rewritten), this run
+          # publishes. The lease makes the push fail, rather than
+          # overwrite, if the branch moved after this check.
+          lease=$(git ls-remote origin "refs/heads/${BADGE_BRANCH}" | cut -f1)
+          if [ -n "${lease}" ]; then
+            git fetch --quiet origin "${lease}"
+            published=$(git log -1 \
+              --format='%(trailers:key=Source-Commit,valueonly)' "${lease}")
+            if [[ "${published}" =~ ^[0-9a-f]{40}$ ]] &&
+               git cat-file -e "${published}^{commit}" 2>/dev/null &&
+               git merge-base --is-ancestor "${GITHUB_SHA}" "${published}"; then
+              echo "${BADGE_BRANCH} has ${published}, which contains" \
+                "${GITHUB_SHA}: not published"
+              exit 0
+            fi
+          fi
+
+          git worktree add --quiet --orphan -b "${BADGE_BRANCH}" ../badge
+          cp "${RUNNER_TEMP}"/coverage-badges/*.json ../badge/
+          git -C ../badge add -A
+          git -C ../badge commit --quiet \
+            -m "Coverage badges from ${GITHUB_SHA}" \
+            -m "Published by coverage.yml. [skip ci]" \
+            -m "Source-Commit: ${GITHUB_SHA}"
+          git -C ../badge push --quiet \
+            --force-with-lease="refs/heads/${BADGE_BRANCH}:${lease}" \
+            origin "HEAD:refs/heads/${BADGE_BRANCH}"
+          for badge in ../badge/*.json; do
+            echo "published: $(cat "${badge}")"
+          done

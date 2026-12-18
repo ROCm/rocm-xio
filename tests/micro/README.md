@@ -109,9 +109,10 @@ $X clean                       # containers a killed run left behind
 `--filter` or `--only` that matches nothing fails the run. `--toolchain IMAGE`
 compiles in another image; the guest image is then needed only for `base`, whose
 output (`build-micro/base`, 65 MB) can be kept and the guest image removed.
-`toolchain/` builds an 880 MB image that compiles these tests and nothing else,
-which is what CI uses and what to use when the 7.9 GB guest image is more than
-you want on a laptop. `xio-micro --help` lists every option.
+`toolchain/` builds a 0.9 GB image that compiles these tests and runs the
+report's tools, and nothing else, which is what CI uses and what to use when the
+7.9 GB guest image is more than you want on a laptop. `xio-micro --help` lists
+every option.
 
 ## What is tested
 
@@ -337,15 +338,19 @@ Rules a case has to follow:
   inlined into each kernel included. `--coverage` gives device code a line table
   (`-Xarch_device -gline-tables-only`, which changes no instruction), rocjitsu's
   pc-coverage plugin records the program counters that ran, and
-  `rocjitsu/gpu-line-cov.py` looks them up. 280 of 286 lines (97.9%) on
-  2026-12-11. The plugin is not in the pinned rocjitsu image: it is one of two
-  patches in `rocjitsu/`, and `rocjitsu/build-image.sh` builds an image that has
-  them, to be passed as `--rocjitsu-image`. With the pinned image the report
-  says "Not measured: the rocjitsu image has no pc-coverage plugin". See
+  `rocjitsu/gpu-line-cov.py` looks them up. 303 of 317 lines (95.6%) on
+  2026-12-17, 72 of 78 of them in `src/`. The plugin is not in the CI's rocjitsu
+  image: it is one of two patches in `rocjitsu/`, and the image the tests run is
+  that image with them, which `rocjitsu/build-image.sh` builds. With a
+  `--rocjitsu-image` that has no plugin the report says "Not measured: the
+  rocjitsu image has no pc-coverage plugin". See
   [rocjitsu/README.md](rocjitsu/README.md).
 - **Host lines.** Source-based `llvm-cov` of the host half of the test binaries,
-  merged over both tiers; the guest sends its profiles out of the VM. 85.8% of
-  lines on 2026-12-11.
+  merged over both tiers; the guest sends its profiles out of the VM. The report
+  gives the library, `src/`, apart from the tests' own code: 675 of 4423 lines
+  (15.3%) on 2026-12-17, and 57.6% of lines with `tests/micro/`. Only `xmt-sdma`
+  links library sources, so most of `src/` is not in these binaries at all;
+  `scripts/test/coverage-unit.sh` measures it from the unit tests.
 - **Race detector.** rocjitsu's race plugin and wait checking are on in the
   `local` tier. 0 findings on 2026-12-11; `report --fail-on-race` fails on one.
 - **Instruction rules.** `instruction-rules.txt` names instructions a kernel
@@ -495,8 +500,10 @@ which it keeps in the Actions cache, as it does `build-micro/base`, so that the
 guest image is imported only when the guest or `xio-micro` changes. It writes
 `report.md` to the job summary and uploads `build-micro/results`. It uses
 qemu-tool-action only to prepare the runner (`/dev/kvm`, oras, zstd): the action
-boots full guest images and waits for SSH, and a micro VM has neither. With the
-pinned rocjitsu image the job reports GPU lines as not measured.
+boots full guest images and waits for SSH, and a micro VM has neither.
+`.github/workflows/coverage.yml` takes `coverage/host.lcov` and
+`coverage/gpu.lcov` from the results of a run on `main` for the coverage badges
+of the top README.
 
 <!-- References -->
 

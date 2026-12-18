@@ -8,6 +8,10 @@
 
 [![VM tests](https://github.com/ROCm/rocm-xio/actions/workflows/test-vm.yml/badge.svg)](https://github.com/ROCm/rocm-xio/actions/workflows/test-vm.yml)
 [![VM SPDK](https://github.com/ROCm/rocm-xio/actions/workflows/test-vm-spdk.yml/badge.svg)](https://github.com/ROCm/rocm-xio/actions/workflows/test-vm-spdk.yml)
+[![Micro tests](https://github.com/ROCm/rocm-xio/actions/workflows/test-micro.yml/badge.svg)](https://github.com/ROCm/rocm-xio/actions/workflows/test-micro.yml)
+
+[![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FROCm%2Frocm-xio%2Fbadges%2Fcoverage.json)](https://github.com/ROCm/rocm-xio/actions/workflows/coverage.yml)
+[![GPU coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FROCm%2Frocm-xio%2Fbadges%2Fcoverage-gpu.json)](https://github.com/ROCm/rocm-xio/actions/workflows/coverage.yml)
 
 [![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)](INSTALL.md)
 [![ROCm](https://img.shields.io/badge/ROCm-supported-green.svg)](https://rocm.docs.amd.com)
@@ -17,10 +21,10 @@
 [![sdma-ep](https://img.shields.io/badge/sdma--ep-supported-green.svg)][ep-sdma]
 [![test-ep](https://img.shields.io/badge/test--ep-supported-green.svg)][ep-test]
 
-[![QEMU](https://img.shields.io/badge/qemu-20261020.g1750344--qemu.aa4344e-blue.svg)](https://hub.docker.com/r/sbates130272/batesste-ci-images-ubuntu-qemu-libvfio-user-sbates-fork)
-[![rocjitsu](https://img.shields.io/badge/rocjitsu-20261020.g7cf462c--rocjitsu.84fb06b-blue.svg)](https://hub.docker.com/r/sbates130272/batesste-ci-images-ubuntu-rocm-rocjitsu)
-[![SPDK](https://img.shields.io/badge/spdk-20261020.g7cf462c--spdk.18d1d8d-blue.svg)](https://hub.docker.com/r/sbates130272/batesste-ci-images-ubuntu-spdk-libvfio-user)
-[![ernic](https://img.shields.io/badge/ernic-20261020.g7cf462c--ernic.31d3114-blue.svg)](https://hub.docker.com/r/sbates130272/batesste-ci-images-ubuntu-rocm-ernic)
+[![QEMU](https://img.shields.io/badge/qemu-20261209.gf1eefd7--qemu.9ff9d82--vfu.9d0916c-blue.svg)](https://github.com/sbates130272/batesste-ci-images/pkgs/container/batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio)
+[![rocjitsu](https://img.shields.io/badge/rocjitsu-20261209.gf1eefd7--rocjitsu.c1beef0-blue.svg)](https://github.com/sbates130272/batesste-ci-images/pkgs/container/batesste-ci-images-ubuntu-rocm-rocjitsu)
+[![SPDK](https://img.shields.io/badge/spdk-20261209.gf1eefd7--spdk.5e718ba-blue.svg)](https://github.com/sbates130272/batesste-ci-images/pkgs/container/batesste-ci-images-ubuntu-spdk-libvfio-user)
+[![ernic](https://img.shields.io/badge/ernic-20261209.gf1eefd7--ernic.2bf1d19--vfu.9d0916c-blue.svg)](https://github.com/sbates130272/batesste-ci-images/pkgs/container/batesste-ci-images-ubuntu-rocm-ernic)
 
 > [!CAUTION]
 > This release is an *early-access* software technology preview. Running

@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: MIT
 #
 # The toolchain the micro tests compile in: hipcc for gfx1250, the HIP
-# runtime the test binaries load, and llvm-cov. About 880 MB, where the
-# vendor's dev image is 9.5 GB, because the tests need a compiler and a
-# runtime and none of the maths libraries. See README.md in this
-# directory for why it is here rather than pulled.
+# runtime the test binaries load, llvm-cov, and Python for the tool that
+# makes line coverage of device code. About 0.9 GB, where the vendor's dev
+# image is 9.5 GB, because the tests need a compiler and a runtime and none
+# of the maths libraries. See README.md in this directory for why it is
+# here rather than pulled.
 #
 #   docker build -t xio-micro-toolchain:local tests/micro/toolchain
 #   tests/micro/xio-micro all --toolchain xio-micro-toolchain:local ...
@@ -76,9 +77,11 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 ARG ROCM_VERSION=10.2
 
-# The C++ standard library the test binaries link against.
+# The C++ standard library the test binaries link against, and Python for
+# rocjitsu/gpu-line-cov.py, which the report step runs here, beside the
+# llvm-dwarfdump it reads a kernel's line table with.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libstdc++-14-dev && \
+    apt-get install -y --no-install-recommends libstdc++-14-dev python3 && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=sdk /opt/rocm /opt/rocm

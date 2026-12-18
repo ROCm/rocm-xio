@@ -176,8 +176,9 @@ if(XIO_USE_KPACK)
 endif()
 
 # Include build options modules early so options are available
-# This makes XIO_USE_SANITIZERS, XIO_USE_CODE_COVERAGE available as
-# cmake command-line options
+# This makes XIO_USE_SANITIZERS, XIO_USE_THREAD_SANITIZER,
+# XIO_USE_CODE_COVERAGE and XIO_STRICT_WARNINGS available as cmake
+# command-line options; xio_set_compiler_flags() below applies them.
 include(XIOCompilerOptions)
 
 # GPU architecture detection (OFFLOAD_ARCH cache var declared
@@ -267,6 +268,10 @@ setup_code_generation(
 # __threadfence_system() path.
 option(XIO_DOORBELL_FENCE_AGGRESSIVE
   "Use aggressive ISA fencing for doorbell writes" OFF)
+
+# Code coverage, the sanitizers and the strict warnings, for every target
+# made from here on (cmake/XIOCompilerOptions.cmake).
+xio_set_compiler_flags()
 
 # GDA provider options for RDMA endpoint
 option(GDA_BNXT "Build BNXT (Broadcom Thor 2) RDMA provider" ON)

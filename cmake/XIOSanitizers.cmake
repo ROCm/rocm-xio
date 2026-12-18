@@ -2,6 +2,14 @@
 #
 # SPDX-License-Identifier: MIT
 
+# Sanitizer builds of host code. xio_add_sanitizers() is called by
+# xio_set_compiler_flags() (XIOCompilerOptions.cmake) and applies to every
+# target made after it. Device code is left alone: a sanitizer has no
+# runtime on a GPU.
+#
+# Every report is fatal (-fno-sanitize-recover=all), so a test that trips a
+# sanitizer fails instead of printing and passing.
+
 option(XIO_USE_SANITIZERS
   "Build with -fsanitize=address, leak, and undefined" OFF)
 option(XIO_USE_THREAD_SANITIZER
@@ -17,28 +25,28 @@ if(XIO_USE_THREAD_SANITIZER)
       "errors concerning unexpected memory mappings.")
 endif()
 
-function(xio_add_sanitizers target)
+function(xio_add_sanitizers)
     if(XIO_USE_SANITIZERS AND XIO_USE_THREAD_SANITIZER)
         message(FATAL_ERROR
           "XIO_USE_SANITIZERS is not compatible with "
           "XIO_USE_THREAD_SANITIZER")
     endif()
 
+    set(sanitizers "")
     if(XIO_USE_SANITIZERS)
-        # TODO: Consider other sanitizer options
-        target_compile_options(${target} PRIVATE -fsanitize=address)
-        target_link_options(${target} PRIVATE -fsanitize=address)
-        target_compile_options(${target} PRIVATE -fsanitize=leak)
-        target_link_options(${target} PRIVATE -fsanitize=leak)
-        target_compile_options(${target} PRIVATE -fsanitize=undefined)
-        target_link_options(${target} PRIVATE -fsanitize=undefined)
-
-        target_compile_options(${target} PRIVATE -fno-omit-frame-pointer)
+        list(APPEND sanitizers address leak undefined)
+    endif()
+    if(XIO_USE_THREAD_SANITIZER)
+        list(APPEND sanitizers thread)
     endif()
 
-    if(XIO_USE_THREAD_SANITIZER)
-        target_compile_options(${target} PRIVATE -fsanitize=thread)
-        target_link_options(${target} PRIVATE -fsanitize=thread)
+    if(sanitizers)
+        list(JOIN sanitizers "," sanitize)
+        xio_add_host_compile_options(
+          -fsanitize=${sanitize}
+          -fno-sanitize-recover=all
+          -fno-omit-frame-pointer)
+        xio_add_host_link_options(-fsanitize=${sanitize})
     endif()
 
     # clang-only
@@ -46,20 +54,17 @@ function(xio_add_sanitizers target)
     # This has a very small runtime penalty (<1%) and will kill the process if
     # undefined integer behaviour occurs (like wrapping a signed integer).
     if(XIO_USE_INTEGER_SANITIZER)
-        if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-            set(integer_sanitize_flags
-                -fsanitize=integer
-                -fsanitize-minimal-runtime
-                -fno-sanitize-recover=integer
-            )
-            target_compile_options(${target} PRIVATE
-              ${integer_sanitize_flags})
-            target_link_options(${target} PRIVATE
-              ${integer_sanitize_flags})
-        else()
+        if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR
+           NOT CMAKE_HIP_COMPILER_ID MATCHES "Clang")
             message(FATAL_ERROR
               "The integer sanitizer is only available on clang")
         endif()
+        xio_add_host_compile_options(
+          -fsanitize=integer
+          -fsanitize-minimal-runtime
+          -fno-sanitize-recover=integer)
+        xio_add_host_link_options(
+          -fsanitize=integer
+          -fsanitize-minimal-runtime)
     endif()
-
 endfunction()

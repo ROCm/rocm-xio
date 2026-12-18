@@ -1406,3 +1406,26 @@ td
 writeIo
 fio's
 kmod's
+
+# ===== Code coverage and sanitizers =====
+ASLR
+AddressSanitizer
+LeakSanitizer
+ThreadSanitizer
+UndefinedBehaviorSanitizer
+XIOClangCompilerOptions
+XIOCompilerOptions
+XIOGNUCompilerOptions
+asan
+cov
+ctors
+initializer
+lcov
+libopenmpi
+openmpi
+profdata
+rnd
+sanitizer
+seccomp
+suppressions
+tsan
