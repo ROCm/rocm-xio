@@ -93,6 +93,31 @@ CMake configuration options
    # Build documentation as part of a normal ROCm XIO build
    cmake -S . -B build -DXIO_BUILD_DOCS=ON
 
+   # Take the Linux NVMe headers from a kernel tree, not from the network
+   cmake -S . -B build \
+     -DXIO_KERNEL_HEADERS_DIR=/lib/modules/$(uname -r)/build
+
+Build without network access
+----------------------------
+
+The NVMe endpoint's definitions are generated from two Linux headers,
+``include/linux/nvme.h`` and ``include/uapi/linux/nvme_ioctl.h``. The first
+build downloads them from the Linux repository at a pinned tag, so that every
+build generates the same definitions, and keeps them in
+``src/include/external/nvme``. Later builds reuse them.
+
+Where the build has no route to GitHub, or reaches it through a proxy that the
+download does not get past, set ``XIO_KERNEL_HEADERS_DIR`` to a kernel tree on
+the build machine. The headers are then copied from it and nothing is
+downloaded. The tree is a kernel source tree or an installed headers tree, such
+as ``/lib/modules/$(uname -r)/build`` once the distribution's kernel headers
+package is installed. The definitions generated from the headers of Linux 6.1
+to 6.18 are identical, so a tree of any of those versions builds the same
+endpoint as the download does.
+
+To fetch the headers again, or to change where they come from, delete
+``src/include/external/nvme`` and build.
+
 CMake build targets
 -------------------
 

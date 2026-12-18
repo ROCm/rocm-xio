@@ -144,6 +144,9 @@ These run in CI without hardware:
   with the node query faked
 - ``test-script-*`` -- ``bash -n`` syntax checks for build, test,
   udev, and DKMS helper scripts
+- ``test-fetch-nvme-headers`` -- the NVMe header fetch, with a synthetic kernel
+  tree and a stub ``curl``: headers copied from a tree, a download, and that a
+  failed fetch leaves no file behind
 
 System tests
 ------------
@@ -159,6 +162,10 @@ System tests
 - ``test-sdma-oss7-reservation`` -- only in a build with the OSS7 SDMA packets:
   a GPU kernel reserves exactly the bytes of the copy it puts on a ring, with
   and without a signal
+- ``test-rdma-completion-errors`` -- a GPU kernel waits on an Ionic or BNXT
+  completion queue that the test writes itself, with no NIC: a completion in
+  error is counted on the ``QueuePair`` with its status, the wait returns, and
+  a failed ``QueuePair`` is not waited on again
 - ``test-sdma-host-channels`` -- needs two GPUs with peer access: the count of
   host-initiated channels of a GPU pair as it grows, and a copy on one channel
   completing while another channel waits on a flag

@@ -708,6 +708,164 @@ static bool is_rocjitsu() {
   return emu_mode != 0;
 }
 
+// ---------------------------------------------------------------------------
+// Physically contiguous host memory for the queues of an emulated controller
+// ---------------------------------------------------------------------------
+// QEMU's and SPDK's NVMe controllers require contiguous queues (CAP.CQR=1) and
+// take a queue as one run of guest-physical memory starting at PRP1. Ordinary
+// host memory is not that: the 16 pages of a 64 KiB hipHostMalloc() buffer are
+// 16 unrelated pages, so the controller reads every SQE after the first page
+// from memory that is not the queue. The kernel module's coherent allocation is
+// contiguous, but the emulated GPU cannot reach it.
+//
+// A transparent huge page is contiguous, and registering it with HIP lets the
+// GPU write to it. Queues longer than a page are carved from such pages. The
+// pages are released with the process, as other host queue memory is.
+
+namespace {
+
+constexpr size_t kContigArenaSize = 2UL << 20;
+
+struct ContigArena {
+  char* base;  // Start of the huge page.
+  char* gpu;   // Device pointer for base.
+  size_t used; // Bytes handed out.
+};
+
+std::vector<ContigArena> gContigArenas;
+std::mutex gContigArenaLock;
+
+// True when the pages of [virt, virt + size) are consecutive in physical
+// memory. Needs the page frame numbers of /proc/self/pagemap, which only root
+// is shown.
+bool isPhysContiguous(const void* virt, size_t size) {
+  const size_t page = 4096;
+  const size_t pages = (size + page - 1) / page;
+  std::vector<uint64_t> entries(pages);
+  int fd = open("/proc/self/pagemap", O_RDONLY);
+  if (fd < 0)
+    return false;
+  const off_t offset = static_cast<off_t>(
+    (reinterpret_cast<uintptr_t>(virt) / page) * sizeof(uint64_t));
+  const ssize_t want = static_cast<ssize_t>(pages * sizeof(uint64_t));
+  const ssize_t got = pread(fd, entries.data(), static_cast<size_t>(want),
+                            offset);
+  close(fd);
+  if (got != want)
+    return false;
+  uint64_t prev = 0;
+  for (size_t i = 0; i < pages; i++) {
+    if (!(entries[i] & (1ULL << 63)))
+      return false; // Not present.
+    const uint64_t pfn = entries[i] & 0x7FFFFFFFFFFFFFULL;
+    if (pfn == 0 || (i > 0 && pfn != prev + 1))
+      return false;
+    prev = pfn;
+  }
+  return true;
+}
+
+// Map one huge page, register it with HIP and check that it is contiguous.
+bool newContigArena(ContigArena* arena, const char* label) {
+  // Twice the size, so that an aligned huge page lies somewhere inside.
+  const size_t span = 2 * kContigArenaSize;
+  void* raw = mmap(nullptr, span, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (raw == MAP_FAILED)
+    return false;
+  char* start = static_cast<char*>(raw);
+  char* base = reinterpret_cast<char*>(
+    (reinterpret_cast<uintptr_t>(start) + kContigArenaSize - 1) &
+    ~static_cast<uintptr_t>(kContigArenaSize - 1));
+  // Unmap what lies outside the huge page. hipHostRegister() may remap the
+  // range it is given, and a mapping of our own has no allocator header
+  // beside it to be damaged.
+  if (base > start)
+    (void)munmap(start, static_cast<size_t>(base - start));
+  char* end = base + kContigArenaSize;
+  if (start + span > end)
+    (void)munmap(end, static_cast<size_t>(start + span - end));
+
+  (void)madvise(base, kContigArenaSize, MADV_HUGEPAGE);
+  memset(base, 0, kContigArenaSize); // Fault it in as one page.
+  (void)mlock(base, kContigArenaSize);
+
+  if (!isPhysContiguous(base, kContigArenaSize)) {
+    ROCXIO_LOG_ERROR("%s: the kernel gave no transparent huge page, so there "
+                     "is no physically contiguous host memory for the queue. "
+                     "Check /sys/kernel/mm/transparent_hugepage/enabled "
+                     "(madvise or always) and that 2 MiB of memory is free "
+                     "in one piece.\n",
+                     label);
+    (void)munmap(base, kContigArenaSize);
+    return false;
+  }
+
+  hipError_t err = hipHostRegister(base, kContigArenaSize,
+                                   hipHostRegisterMapped);
+  if (err != hipSuccess) {
+    ROCXIO_LOG_ERROR("%s: hipHostRegister failed for the queue's huge page: "
+                     "%s\n",
+                     label, hipGetErrorString(err));
+    (void)munmap(base, kContigArenaSize);
+    return false;
+  }
+  void* gpu = nullptr;
+  if (hipHostGetDevicePointer(&gpu, base, 0) != hipSuccess || !gpu)
+    gpu = base;
+
+  arena->base = base;
+  arena->gpu = static_cast<char*>(gpu);
+  arena->used = 0;
+  return true;
+}
+
+// A zeroed, page-aligned, physically contiguous queue of size bytes, or
+// nullptr. *gpu is the pointer a GPU kernel uses for it.
+void* allocContigHostQueue(size_t size, void** gpu, const char* label) {
+  const size_t page = 4096;
+  size = (size + page - 1) & ~(page - 1);
+  if (size > kContigArenaSize) {
+    ROCXIO_LOG_ERROR("%s: a %zu-byte queue is larger than a huge page (%zu "
+                     "bytes) and cannot be made physically contiguous.\n",
+                     label, size, kContigArenaSize);
+    return nullptr;
+  }
+
+  std::lock_guard<std::mutex> lock(gContigArenaLock);
+  ContigArena* arena = nullptr;
+  for (auto& candidate : gContigArenas) {
+    if (kContigArenaSize - candidate.used >= size) {
+      arena = &candidate;
+      break;
+    }
+  }
+  if (!arena) {
+    ContigArena fresh{};
+    if (!newContigArena(&fresh, label))
+      return nullptr;
+    gContigArenas.push_back(fresh);
+    arena = &gContigArenas.back();
+  }
+  void* virt = arena->base + arena->used;
+  *gpu = arena->gpu + arena->used;
+  arena->used += size;
+  return virt;
+}
+
+// Queue memory from allocContigHostQueue() is not freed piece by piece.
+bool isContigHostQueue(const void* ptr) {
+  std::lock_guard<std::mutex> lock(gContigArenaLock);
+  const char* p = static_cast<const char*>(ptr);
+  for (const auto& arena : gContigArenas) {
+    if (p >= arena.base && p < arena.base + kContigArenaSize)
+      return true;
+  }
+  return false;
+}
+
+} // namespace
+
 hipError_t allocHostMemory(size_t size, void** ptr, const char* label,
                            unsigned flags) {
   if (!ptr || size == 0) {
@@ -803,6 +961,9 @@ hipError_t allocHostMemory(size_t size, void** ptr, const char* label,
 
 void freeHostMemory(void* ptr, unsigned flags) {
   if (!ptr)
+    return;
+
+  if (isContigHostQueue(ptr))
     return;
 
   // Mirror the alloc-side redirect: under rocjitsu every host allocation
@@ -1807,6 +1968,26 @@ __host__ int setupQueueForGpu(size_t size, bool is_device, uint32_t nvme_bdf,
   // correct GPA.  On rocjitsu the GPU kernel runs as host CPU code, so any
   // CPU-accessible pointer is also GPU-accessible.
   {
+    // A queue of more than one page is created as physically contiguous
+    // (PC=1), so it has to be: take it from a huge page.
+    if (!is_device && is_emulated && size > 4096) {
+      void* gpu = nullptr;
+      void* contig = allocContigHostQueue(size, &gpu, queue_name);
+      if (!contig)
+        return -ENOMEM;
+      setup->virt = contig;
+      setup->gpu = gpu;
+      setup->phys = getPhysAddr(contig);
+      if (setup->phys == 0) {
+        ROCXIO_LOG_ERROR("%s: no physical address for the queue\n", queue_name);
+        return -EFAULT;
+      }
+      ROCXIO_LOG_INFO("%s (contiguous huge page): virt=%p gpu=%p phys=0x%llx "
+                      "size=%zu\n",
+                      queue_name, contig, gpu, (unsigned long long)setup->phys,
+                      size);
+      return 0;
+    }
     if (!is_device && is_emulated) {
       void* plain = nullptr;
       hipError_t perr = allocHostMemory(size, &plain, queue_name,

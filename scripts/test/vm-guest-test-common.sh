@@ -22,6 +22,9 @@
 #   BUILD_DIR     cmake build directory  (default: $SRC_DIR/build)
 #   OFFLOAD_ARCH  GPU offload arch       (default: gfx1250)
 #   SKIP_GPU      Set to 1 to skip GPU bring-up  (default: 0)
+#   XIO_KERNEL_HEADERS_DIR  Kernel tree to take the NVMe headers from, for a
+#                 guest with no route to GitHub, e.g.
+#                 /lib/modules/$(uname -r)/build  (default: download them)
 
 banner() {
     echo ""
@@ -158,6 +161,7 @@ build_xio_tester() {
         -DROCM_PATH="${ROCM_PATH}" \
         -DCMAKE_PREFIX_PATH="${ROCM_PATH}" \
         -DBUILD_TESTING=ON \
+        ${XIO_KERNEL_HEADERS_DIR:+-DXIO_KERNEL_HEADERS_DIR="${XIO_KERNEL_HEADERS_DIR}"} \
         ${CMAKE_EXTRA_FLAGS:-}
 
     banner "Building rocm-xio (xio-tester only)"

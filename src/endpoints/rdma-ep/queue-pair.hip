@@ -163,6 +163,24 @@ QueuePair::~QueuePair() {
 
 // --- Wave-level helper ---
 
+__device__ uint32_t QueuePair::completion_errors() const {
+  return __hip_atomic_load(const_cast<uint32_t*>(&cqe_errors_),
+                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+__device__ uint32_t QueuePair::first_error_status() const {
+  return __hip_atomic_load(const_cast<uint32_t*>(&cqe_first_status_),
+                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+__device__ void QueuePair::record_cqe_error(uint32_t status) {
+  if (__hip_atomic_fetch_add(&cqe_errors_, 1u, __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+    __hip_atomic_store(&cqe_first_status_, status, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
+  }
+}
+
 __device__ uint64_t QueuePair::get_same_qp_lane_mask() {
   uint64_t active = get_active_lane_mask();
   uintptr_t this_qp = reinterpret_cast<uintptr_t>(this);

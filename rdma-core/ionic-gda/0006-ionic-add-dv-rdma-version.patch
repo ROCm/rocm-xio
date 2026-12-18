@@ -1,0 +1,48 @@
+--- a/providers/ionic/ionic_dv.c	2026-12-17 16:55:12.885977831 -0600
++++ b/providers/ionic/ionic_dv.c	2026-12-17 16:55:29.338316569 -0600
+@@ -42,6 +42,14 @@
+ 	return ionic_ctx_udma_mask(to_ionic_ctx(ibctx));
+ }
+ 
++uint8_t ionic_dv_ctx_get_rdma_version(struct ibv_context *ibctx)
++{
++	if (!is_ionic_ctx(ibctx))
++		return 0;
++
++	return to_ionic_ctx(ibctx)->version;
++}
++
+ uint8_t ionic_dv_pd_get_udma_mask(struct ibv_pd *ibpd)
+ {
+ 	if (!is_ionic_pd(ibpd))
+--- a/providers/ionic/ionic_dv.h	2026-12-17 16:55:13.161973534 -0600
++++ b/providers/ionic/ionic_dv.h	2026-12-17 16:55:29.338378717 -0600
+@@ -101,6 +101,20 @@
+ 	struct ibv_context *ibctx);
+ 
+ /**
++ * ionic_dv_ctx_get_rdma_version - Get the RDMA version
++ *   of the device.
++ *
++ * The version selects the opcode numbers of a work
++ * request: a version 1 device and a version 2 device
++ * number them differently. An application that writes
++ * its own WQEs has to use the set of this version.
++ *
++ * Returns 0 if ibctx is not an ionic context.
++ */
++uint8_t ionic_dv_ctx_get_rdma_version(
++	struct ibv_context *ibctx);
++
++/**
+  * ionic_dv_pd_get_udma_mask - Get mask of udma
+  *   pipeline ids of pd or parent domain.
+  */
+--- a/providers/ionic/libionic.map	2026-12-17 16:55:13.425969423 -0600
++++ b/providers/ionic/libionic.map	2026-12-17 16:55:29.338417430 -0600
+@@ -27,4 +27,5 @@
+ IONIC_1.1 {
+ 	global:
+ 		ionic_dv_create_cq_ex;
++		ionic_dv_ctx_get_rdma_version;
+ } IONIC_1.0;

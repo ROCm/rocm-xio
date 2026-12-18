@@ -49,6 +49,8 @@ struct ionicdv_funcs_t {
   struct ibv_cq_ex* (*create_cq_ex)(struct ibv_context* ibctx,
                                     struct ibv_cq_init_attr_ex* ex,
                                     struct ionic_cq_init_attr_ex* ionic_ex);
+  /* Null with a libionic that does not have it. */
+  uint8_t (*ctx_get_rdma_version)(struct ibv_context* ibctx);
 };
 
 } // namespace rdma_ep

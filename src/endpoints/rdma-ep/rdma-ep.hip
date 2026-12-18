@@ -75,6 +75,11 @@ __global__ void rdma_ep_kernel(QueuePair* qp, void* src_ptr, void* dst_ptr,
 
     qp->quiet_single();
 
+    // The NIC failed the work request and completes nothing after it. The
+    // host reads the count and fails the run.
+    if (qp->completion_errors())
+      break;
+
     if (substepStats) {
       ss_t1 = wall_clock64();
       substepStats->cqPoll += ss_t1 - ss_t0;
@@ -161,12 +166,16 @@ __global__ void rdma_ep_batch_kernel(
       qp->quiet_single();
       unsigned long long int t1 = wall_clock64();
 
-      for (unsigned b = 0; b < batch_count; b++) {
+      // A batch the NIC failed is not timed, verified or counted. The host
+      // reads the count and fails the run.
+      const bool failed = qp->completion_errors() != 0;
+
+      for (unsigned b = 0; !failed && b < batch_count; b++) {
         if (timingStats && t1 > sh_start[b])
           updateTimingStats(timingStats, t1 - sh_start[b]);
       }
 
-      if (doVerify) {
+      if (doVerify && !failed) {
         for (unsigned b = 0; b < batch_count; b++) {
           unsigned op = infinite ? b : sh_ops_done + b;
           uint8_t* dst = buf + (size_t)b * 2 * transferSize + transferSize;
@@ -175,7 +184,10 @@ __global__ void rdma_ep_batch_kernel(
         }
       }
 
-      sh_ops_done += batch_count;
+      if (failed)
+        sh_stop = true;
+      else
+        sh_ops_done += batch_count;
       if (!infinite && sh_ops_done >= iterations)
         sh_stop = true;
       if (stopRequested && *stopRequested)
@@ -236,6 +248,10 @@ __global__ void pingpong_client_kernel(QueuePair* qp, PingPongBuf* send_buf,
     qp->put_nbi_single(remote_recv_addr, send_buf, pp_size, true);
     qp->quiet_single();
 
+    // The ping did not go out, so no pong will come.
+    if (qp->completion_errors())
+      break;
+
     while (recv_buf->seq != iter)
       __builtin_amdgcn_s_sleep(1);
 
@@ -268,6 +284,9 @@ __global__ void pingpong_server_kernel(QueuePair* qp, PingPongBuf* send_buf,
 
     qp->put_nbi_single(remote_recv_addr, send_buf, pp_size, true);
     qp->quiet_single();
+
+    if (qp->completion_errors())
+      break;
   }
 }
 
@@ -281,6 +300,27 @@ __global__ void pingpong_server_kernel(QueuePair* qp, PingPongBuf* send_buf,
 
 #include "tcp-exchange.hpp"
 #include "xio-env.h"
+
+// A kernel whose work request the NIC fails stops early and reports nothing
+// itself. Turn the count it left on the QueuePair into a failed run.
+static hipError_t checkCompletions(xio::rdma_ep::Backend& backend,
+                                   const char* what, unsigned queue) {
+  uint32_t status = 0;
+  int errors = backend.completion_errors(&status);
+  if (errors == 0)
+    return hipSuccess;
+  if (errors < 0) {
+    ROCXIO_LOG_ERROR("rdma-ep: %s (queue %u): could not read the completion "
+                     "status of the QueuePair\n",
+                     what, queue);
+  } else {
+    ROCXIO_LOG_ERROR("rdma-ep: %s (queue %u): the NIC failed %d work "
+                     "request%s; status of the first is 0x%x. The work asked "
+                     "for was not done.\n",
+                     what, queue, errors, errors == 1 ? "" : "s", status);
+  }
+  return hipErrorRuntimeOther;
+}
 
 namespace xio {
 namespace rdma_ep {
@@ -605,6 +645,14 @@ static hipError_t rdma_ep_loopback(xio::XioEndpointConfig* config,
     }
   }
 
+  for (uint16_t q = 0; q < numQueues; q++) {
+    hipError_t cqErr = checkCompletions(*queues[q].backend, "loopback", q);
+    if (cqErr != hipSuccess)
+      result = cqErr;
+  }
+  if (result != hipSuccess)
+    goto cleanup;
+
   if (config->iterations > 0) {
     ROCXIO_LOG_INFO("rdma-ep: Kernel completed"
                     " %u iterations",
@@ -866,6 +914,8 @@ hipError_t run(XioEndpointConfig* config) {
                                       0, nullptr);
       if (herr == hipSuccess)
         herr = xio::syncHipKernel("rdma-ep", "rdma_write_kernel", 0, nullptr);
+      if (herr == hipSuccess)
+        herr = checkCompletions(backend, "RDMA WRITE", 0);
       if (herr != hipSuccess) {
         ROCXIO_LOG_ERROR("rdma-ep: WRITE kernel failed:"
                          " %s\n",
@@ -989,6 +1039,8 @@ hipError_t run(XioEndpointConfig* config) {
         herr = xio::syncHipKernel("rdma-ep", "pingpong_client_kernel", 0,
                                   nullptr);
       }
+      if (herr == hipSuccess)
+        herr = checkCompletions(backend, "ping-pong client", 0);
       if (herr != hipSuccess) {
         ROCXIO_LOG_ERROR("rdma-ep: Pingpong client kernel"
                          " failed: %s\n",
@@ -1044,6 +1096,8 @@ hipError_t run(XioEndpointConfig* config) {
         herr = xio::syncHipKernel("rdma-ep", "pingpong_server_kernel", 0,
                                   nullptr);
       }
+      if (herr == hipSuccess)
+        herr = checkCompletions(backend, "ping-pong server", 0);
       if (herr != hipSuccess) {
         ROCXIO_LOG_ERROR("rdma-ep: Pingpong server kernel"
                          " failed: %s\n",
