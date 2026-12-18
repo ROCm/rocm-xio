@@ -533,23 +533,79 @@ Code coverage
 
 ``README.md`` has two coverage badges, both of the library, ``src/``, and both
 made on ``main`` by ``.github/workflows/coverage.yml``, which writes them to the
-branch ``badges``. They are different measures.
+branch ``badges``. They are two measures of what three sets of tests run:
 
-**Coverage** is of host code: of the lines the compiler instrumented, those a
-test ran. Code no test runs counts against it, so the paths that need an NVMe
-drive, an RDMA NIC or SDMA hardware keep it low. Two sets of tests add to it:
+- The tests that need no hardware.
+- The VM tests (``.github/workflows/test-vm.yml``), whose guest has an emulated
+  GPU, NVMe drives and an RDMA NIC, and which therefore run the endpoints
+  against devices. Each lane measures what it runs.
+- The micro tests (``tests/micro``).
 
-- The tests that need no hardware. ``scripts/test/coverage-unit.sh`` builds a
-  tree with ``-DXIO_USE_CODE_COVERAGE=ON``, runs them and writes
-  ``build-coverage/coverage/unit.lcov`` and ``unit.txt``.
-- The micro tests, built with ``-DXIO_MICRO_COVERAGE=ON``, which write
-  ``build-micro/results/coverage/host.lcov``.
+**Host Code Cov.** is of host code: of the lines that have code in an object
+of a build with ``-DXIO_USE_CODE_COVERAGE=ON``, those a test ran. An object no
+test ran counts in full as not run.
 
-**GPU coverage** is of device code, from the micro tests on the emulated GPU:
-of the lines a test kernel has in its line table, those that ran. The badge
-gives that number of lines beside the percentage, because it is small: a
-``__device__`` function that no test kernel uses has no code, and is absent
-rather than uncovered. ``tests/micro/README.md`` describes how it is measured.
+**GPU Code Cov.** is of device code: of the lines that the kernels of the
+measured programs have in their line tables, those that ran on the emulated
+GPU. The programs are ``xio-tester`` and the tests of each VM lane, and the
+micro tests. The badge gives the number of lines beside the percentage,
+because a ``__device__`` function that none of those kernels uses has no code,
+and is absent rather than uncovered.
+
+Both leave out the code for devices that none of those tests has, which
+``scripts/test/coverage-exclude.txt`` lists with the reasons: the Broadcom BNXT
+and Mellanox mlx5 RDMA providers. That code is tested on the hardware itself,
+and counting it would put a ceiling on the figures that no test in CI could
+lift.
+
+How host code is measured
+-------------------------
+
+``-DXIO_USE_CODE_COVERAGE=ON`` compiles host code with ``--coverage``: every
+object gets a ``.gcno`` file beside it, which lists the lines that have code,
+and every program that runs adds its counts to a ``.gcda`` file there.
+``scripts/test/coverage-gcov.py`` reads them through ``llvm-cov gcov`` and
+writes lcov. Two things use it:
+
+- ``scripts/test/coverage-unit.sh`` builds such a tree, runs the tests that
+  need no hardware and writes ``build-coverage/coverage/unit.lcov`` and
+  ``unit.txt``.
+- A VM lane's guest script, with ``XIO_COVERAGE=1``, builds that way and
+  writes ``build/coverage/host.lcov`` when it ends, which the workflow takes
+  out of the guest.
+
+This is the gcov kind of coverage and not the source-based kind of clang
+(``-fprofile-instr-generate``), because the clang of ROCm 10.2, which the VM
+guest has, cannot build the latter for a HIP source that is compiled with
+``-fgpu-rdc`` and has a static initializer: it stops with "unknown special
+variable with appending linkage: llvm.global_ctors".
+
+The micro tests build without ``-fgpu-rdc`` and measure their host code the
+source-based way, which counts more of a function's lines as lines. Their
+coverage therefore only adds to the lines the other two have: a line of
+theirs counts where the gcov files have that line, as one that ran.
+
+How device code is measured
+---------------------------
+
+A build for coverage gives device code a line table, which changes no
+instruction. The rocjitsu that serves a GPU has a plugin that records which
+instructions of each kernel ran, and ``tests/micro/rocjitsu/gpu-line-cov.py``
+looks those up in the line tables. ``tests/micro/README.md`` and
+``tests/micro/rocjitsu/README.md`` describe the plugin and the image that has
+it.
+
+In a VM lane there is a step between the two. The guest's ROCr translates a
+code object as it loads it, from gfx1250 revision B0, which the compiler
+writes, to A0, which the emulated GPU is (``libhsa_hotswap_rocjitsu.so``). The
+instructions that ran are then not at the addresses the line table has.
+``rj_pretranslate`` of the rocjitsu image makes the same translation outside
+the guest, and ``gpu-line-cov.py --loaded`` takes an address of the translated
+code back to one of the code the compiler wrote, by aligning the two versions
+of each function.
+
+The figures
+-----------
 
 ``scripts/test/coverage-summary.py`` merges the lcov files into both figures,
 with a table by directory:
@@ -559,39 +615,41 @@ with a table by directory:
    scripts/test/coverage-unit.sh
    scripts/test/coverage-summary.py \
      --host build-coverage/coverage/unit.lcov \
-     --host build-micro/results/coverage/host.lcov \
+     --host-hits build-micro/results/coverage/host.lcov \
      --gpu build-micro/results/coverage/gpu.lcov
 
-A pull request fails when a figure is under its floor, which is set a little
-under what is measured so that the figure cannot slide. Raise a floor as tests
-are added:
+Each VM lane keeps what it measured as the artifact ``coverage-vm-<lane>``:
+``host.lcov`` for ``--host`` and ``gpu.lcov`` for ``--gpu``. On 2026-12-18,
+with five of the six lanes run in one guest on a workstation, the three sets
+of tests together ran 50% of 10782 host lines and 36% of 1105 device lines.
+The tests that need no hardware and the micro tests alone run 22% of the host
+lines.
+
+Two figures have a floor, under which a pull request fails. A floor is set a
+little under what is measured so that the figure cannot slide; raise it as
+tests are added:
 
 ==================================  =====  =========  ===================
 Figure                              Floor  Measured   Checked by
 ==================================  =====  =========  ===================
-Host lines, tests without hardware  15%    15.6%      ``coverage.yml``
-Device lines, micro tests           85%    92.3%      ``test-micro.yml``
+Host lines, tests without hardware  16%    17.2%      ``coverage.yml``
+Device lines of the micro tests     85%    92.3%      ``test-micro.yml``
 ==================================  =====  =========  ===================
 
-The measured figures are of 2026-12-18. About 490 more host lines that no test
-runs, or seven more device lines, would bring a figure under its floor: the
-answer is a test for them, with the hardware faked where it has to be, as
-``test-rdma-psn`` and ``test-ibv-wrapper-dmabuf`` do. The Coverage badge adds
-the host lines the micro tests run, and so reads higher than the first row.
+The measured figures are of 2026-12-18. About 720 more host lines that no test
+runs, or seven more device lines among those the micro tests' kernels have,
+would bring a figure under its floor: the answer is a test for them, with the
+hardware faked where it has to be, as ``test-rdma-psn`` and
+``test-ibv-wrapper-dmabuf`` do. The VM lanes have no floor: each shows what it
+ran in its job summary.
 
-``coverage-unit.sh`` needs two things of the toolchain:
+``coverage-unit.sh`` needs clang for the C++ sources as well as the HIP ones,
+which it sets, and an ``llvm-cov`` that reads what that clang wrote. ROCm 10.2
+ships one. ROCm 7.2 does not, and Ubuntu's ``llvm-20`` reads its files;
+``coverage-gcov.py`` takes the first it finds that does.
 
-- A clang that can instrument the host code of a HIP source built with
-  ``-fgpu-rdc``. The one of ROCm 7.2 can. The one of ROCm 10.2 cannot: it stops
-  at a source that has a static initializer, with "unknown special variable
-  with appending linkage: llvm.global_ctors", and the configure step says so.
-- An ``llvm-profdata`` and ``llvm-cov`` that read that clang's profiles. ROCm
-  7.2 ships neither; Ubuntu's ``llvm-20`` reads its profiles, and the script
-  takes the first pair it finds that does.
-
-CI runs it in the ``rocm/dev-ubuntu-24.04:7.2`` container, which is also the way
-to run it on a machine whose ROCm cannot. The files it leaves,
-``build-coverage`` among them, are root's:
+CI runs it in the ``rocm/dev-ubuntu-24.04:7.2`` container. To do the same
+there, where the files it leaves, ``build-coverage`` among them, are root's:
 
 .. code-block:: bash
 

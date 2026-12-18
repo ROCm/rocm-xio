@@ -96,15 +96,23 @@ xio_add_bash_syntax_test(
   test-script-dkms-common
   ${CMAKE_SOURCE_DIR}/kernel/dkms-common.sh)
 
-# The merge of lcov files into the coverage figures, on files it makes up.
+# The coverage scripts, on input they make up: the merge of lcov files
+# into the figures, the reading of gcov's output, and the line coverage of
+# device code from what a rocjitsu recorded.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)
-  add_test(NAME test-coverage-summary
-    COMMAND ${Python3_EXECUTABLE}
-      ${CMAKE_SOURCE_DIR}/scripts/test/coverage-summary.py --self-test)
-  set_tests_properties(test-coverage-summary PROPERTIES
-    LABELS "unit;scripts"
-    TIMEOUT 30)
+  foreach(script IN ITEMS
+      scripts/test/coverage-summary.py
+      scripts/test/coverage-gcov.py
+      tests/micro/rocjitsu/gpu-line-cov.py)
+    cmake_path(GET script STEM name)
+    add_test(NAME test-${name}
+      COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/${script} --self-test)
+    set_tests_properties(test-${name} PROPERTIES
+      LABELS "unit;scripts"
+      TIMEOUT 30)
+  endforeach()
 endif()
 
 xio_add_bash_unit_test(

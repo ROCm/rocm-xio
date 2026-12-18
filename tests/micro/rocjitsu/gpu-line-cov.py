@@ -5,14 +5,16 @@
 """Source-line coverage of GPU device code, from rocjitsu's pc-coverage
 plugin.
 
-  gpu-line-cov.py --binary BIN --log LOG [--log LOG ...]
+  gpu-line-cov.py --binary BIN [--loaded ELF] --log LOG [--log LOG ...]
                   [--binary BIN2 --log LOG ...]
                   [--only PREFIX ...] [--map OLD=NEW ...]
                   [--lcov OUT.info] [--json OUT.json]
+  gpu-line-cov.py --extract BIN OUT
   gpu-line-cov.py --self-test
 
 BIN is a HIP executable whose device code was compiled with a line table
-(`-Xarch_device -g` or `-Xarch_device -gline-tables-only`). LOG is a
+(`-Xarch_device -g` or `-Xarch_device -gline-tables-only`), or that device
+code by itself, which --extract writes to OUT. LOG is a
 pc-coverage.log written by a rocjitsu that ran it; each --log belongs to
 the --binary before it. A log is matched against its own binary first and
 against the others only for kernels that binary does not have, so a log
@@ -41,6 +43,19 @@ loaded, and the entry keeps its distance from the descriptor. A kernel
 that is in none of the binaries, such as the runtime's own
 `__amd_rocclr_*` kernels, is counted as foreign and otherwise ignored.
 
+--loaded ELF is the device code of the BIN before it as it was loaded,
+for a runtime that translates a code object on the way: ROCr's hotswap
+does, from gfx1250 revision B0 to A0, wherever its translator is
+installed (rj_pretranslate of the rocjitsu image makes the same code
+object from the one in BIN). The translation gives a function another
+address and another length and leaves the line table as it was, so a
+record, which is of the translated code, is matched against ELF, and each
+address in it is taken back to one in BIN before its line is looked up. A
+function of the one is aligned with the function of that name in the
+other on their 32-bit words; a word the translation put in stands for the
+one after it. A record that is laid out as BIN is, because nothing
+translated that run, is still read as one of BIN.
+
 --only keeps the source files whose path starts with PREFIX. --map
 rewrites a path prefix in what is written, to turn the paths of the
 build container into those of a checkout. Both may be repeated.
@@ -66,6 +81,7 @@ The exit status is 0 when the report was written, whatever it says.
 
 import argparse
 import bisect
+import difflib
 import collections
 import io
 import json
@@ -111,8 +127,15 @@ def elf_sections(data):
     return by_name, secs
 
 
+EM_AMDGPU = 224
+
+
 def device_objects(data):
-    """The amdgcn code objects clang embedded in a HIP executable."""
+    """The amdgcn code objects clang embedded in a HIP executable, or the
+    image itself if it is one."""
+    if data[:4] == b"\x7fELF" and \
+            struct.unpack_from("<H", data, 0x12)[0] == EM_AMDGPU:
+        return [data]
     fat = elf_sections(data)[0].get(".hip_fatbin")
     if not fat:
         return []
@@ -165,6 +188,60 @@ def dwarfdump_line_table(obj, tool):
             die(f"cannot run {tool}: {err}")
 
 
+def code_words(obj, addr, size):
+    """The 32-bit words of obj at addr, an address in one of its sections
+    that have contents."""
+    for sec in elf_sections(obj)[1]:
+        if sec[1] == 1 and sec[3] <= addr and addr + size <= sec[3] + sec[5]:
+            return struct.unpack_from(f"<{size // 4}I", obj,
+                                      sec[4] + addr - sec[3])
+    return ()
+
+
+def word_map(old, new):
+    """For each word of new, the index of the word of old it stands for:
+    itself where the two agree, its counterpart where a run of words was
+    replaced by one as long, and otherwise the word of old that follows,
+    or the last."""
+    out = [0] * len(new)
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        for j in range(j1, j2):
+            i = i1 + j - j1 if tag == "equal" or i2 - i1 == j2 - j1 else i1
+            out[j] = min(i, len(old) - 1)
+    return out
+
+
+class Translation:
+    """The addresses of a code object as it was loaded, as addresses of
+    the code object it was translated from."""
+
+    def __init__(self, original, fns, loaded, loaded_fns):
+        self.original, self.loaded = original, loaded
+        self.old = {name: (addr, size) for addr, size, name in fns}
+        self.fns = loaded_fns
+        self.starts = [f[0] for f in loaded_fns]
+        self.maps = {}
+
+    def address(self, addr):
+        """addr of the loaded code in the original, or None when it is
+        in no function the original has."""
+        i = bisect.bisect_right(self.starts, addr) - 1
+        if i < 0 or addr >= self.fns[i][0] + self.fns[i][1]:
+            return None
+        start, size, name = self.fns[i]
+        if name not in self.old:
+            return None
+        if name not in self.maps:
+            self.maps[name] = word_map(
+                code_words(self.original, *self.old[name]),
+                code_words(self.loaded, start, size))
+        index = (addr - start) // 4
+        if index >= len(self.maps[name]):
+            return None
+        return self.old[name][0] + 4 * self.maps[name][index]
+
+
 ROW = re.compile(r"^0x([0-9a-f]+)\s+(\d+)\s+\d+\s+(\d+)\s+\d+\s+\d+"
                  r"(?:\s+\d+)?\s*(.*)$")
 
@@ -214,7 +291,7 @@ def parse_line_table(text):
 class Binary:
     """The device code of one HIP executable."""
 
-    def __init__(self, path, data, line_table):
+    def __init__(self, path, data, line_table, loaded=None):
         self.path = path
         objs = device_objects(data)
         if len(objs) != 1:
@@ -226,7 +303,18 @@ class Binary:
                 "-Xarch_device -g")
         self.row_starts = [r[0] for r in self.rows]
         self.fn_starts = [f[0] for f in self.fns]
-        self.fn_addr = {f[2]: f[0] for f in self.fns}
+        # A record is of the code as it was loaded: that is where its
+        # kernel is looked for and what its addresses are of.
+        self.translation = None
+        self.loaded_kds, loaded_fns = self.kds, self.fns
+        if loaded is not None:
+            self.loaded_kds, loaded_fns = symbols(loaded)
+            if not self.loaded_kds:
+                die(f"{path}: the code object given as loaded has no "
+                    "kernels")
+            self.translation = Translation(objs[0], self.fns, loaded,
+                                           loaded_fns)
+        self.fn_addr = {f[2]: f[0] for f in loaded_fns}
 
     def function(self, addr):
         i = bisect.bisect_right(self.fn_starts, addr) - 1
@@ -240,13 +328,30 @@ class Binary:
             return self.rows[i]
         return None
 
+    def original(self, addr):
+        """An address of the loaded code in the code the line table is
+        of, or None."""
+        if self.translation is None:
+            return addr
+        return self.translation.address(addr)
+
     def match(self, sym, kernel_object, entry_offset):
-        """Kernels of this binary a record can be: of that name, if the
-        record has one, and loaded the way the record says."""
-        return [name for name, kd in sorted(self.kds.items())
-                if sym in ("?", name) and name in self.fn_addr
-                and kd % PAGE == kernel_object % PAGE
-                and kd + entry_offset == self.fn_addr[name]]
+        """[(kernel, where its descriptor is, whether that is in the
+        translated code)] a record can be: of that name, if the record
+        has one, and laid out the way the record says, which is as the
+        code was loaded or, failing that, as it was built."""
+        def laid_out(kds, fn_addr):
+            return [(name, kd) for name, kd in sorted(kds.items())
+                    if sym in ("?", name) and name in fn_addr
+                    and name in self.kds
+                    and kd % PAGE == kernel_object % PAGE
+                    and kd + entry_offset == fn_addr[name]]
+        found = [(name, kd, self.translation is not None)
+                 for name, kd in laid_out(self.loaded_kds, self.fn_addr)]
+        if not found and self.translation is not None:
+            found = [(name, kd, False) for name, kd in laid_out(
+                self.kds, {f[2]: f[0] for f in self.fns})]
+        return found
 
 
 # --------------------------------------------------------------------------
@@ -294,10 +399,10 @@ def read_log(text):
 def attribute(owner, binaries, key):
     """[(binary, kernel)] a record's kernel can be: in the binary the log
     was given for if it has it, else in any other."""
-    found = [(owner, name) for name in owner.match(*key)]
+    found = [(owner, kernel) for kernel in owner.match(*key)]
     if not found:
-        found = [(b, name) for b in binaries.values() if b is not owner
-                 for name in b.match(*key)]
+        found = [(b, kernel) for b in binaries.values() if b is not owner
+                 for kernel in b.match(*key)]
     return found
 
 
@@ -336,10 +441,10 @@ def collect(pairs, binaries, logs):
                 if len(found) > 1:
                     report["problems"].append(
                         f"{log}: kernel {sym} at {kernel_object:#x} could "
-                        "be any of " + ", ".join(f"{b.path}:{name}"
-                                                 for b, name in found))
+                        "be any of " + ", ".join(f"{b.path}:{kernel[0]}"
+                                                 for b, kernel in found))
                     continue
-                b, name = found[0]
+                b, (name, kd, translated) = found[0]
                 info["resolved_by_layout"] += sym == "?"
                 seen = offsets.setdefault((b.path, name), set())
                 seen.update(pcs)
@@ -348,8 +453,11 @@ def collect(pairs, binaries, logs):
                 k["pcs"] = len(seen)
                 k["executions"] += sum(pcs.values())
                 for offset, count in pcs.items():
-                    addr = b.kds[name] + offset
-                    if b.row(addr) and b.function(addr):
+                    addr = kd + offset
+                    if translated:
+                        addr = b.original(addr)
+                    if addr is not None and b.row(addr) and \
+                            b.function(addr):
                         hits[b.path][addr] += count
                     else:
                         info["unmapped_pcs"] += 1
@@ -427,9 +535,10 @@ def cover(pairs, binaries, logs, only=(), maps=()):
 # needs no GPU, no compiler and no llvm-dwarfdump.
 # --------------------------------------------------------------------------
 
-def _elf(sections, syms=()):
-    """A 64-bit ELF image with the given {name: bytes} sections and
-    [(name, info, value, size)] symbols; only what this tool reads."""
+def _elf(sections, syms=(), addrs=None):
+    """A 64-bit ELF image with the given {name: bytes} sections, at the
+    addresses of {name: address}, and [(name, info, value, size)] symbols;
+    only what this tool reads."""
     strtab = b"\0"
     symtab = b"\0" * 24
     for name, info, value, size in syms:
@@ -453,8 +562,8 @@ def _elf(sections, syms=()):
         link = names.index(".strtab") + 1 if name == ".symtab" else 0
         entsize = 24 if name == ".symtab" else 0
         headers.append(struct.pack(
-            "<IIQQQQIIQQ", name_off[name], 1, 0, 0, 64 + len(body),
-            len(sections[name]), link, 0, 1, entsize))
+            "<IIQQQQIIQQ", name_off[name], 1, 0, (addrs or {}).get(name, 0),
+            64 + len(body), len(sections[name]), link, 0, 1, entsize))
         body += sections[name]
     head = bytearray(64)
     head[:5] = b"\x7fELF\x02"
@@ -492,11 +601,23 @@ file_names[  0]:
 """
 
 
-def _record(symbol, kernel_object, pcs, record="dispatch"):
+def _record(symbol, kernel_object, pcs, record="dispatch", entry=0xfc0):
     return json.dumps({
         "schema": RECORD_SCHEMA, "record": record,
         "kernel_symbol": symbol, "kernel_object": kernel_object,
-        "entry_offset": 0xfc0, "pcs": pcs})
+        "entry_offset": entry, "pcs": pcs})
+
+
+def _bundle(obj):
+    """A HIP executable holding obj as its one device code object."""
+    triple = b"hip-amdgcn-amd-amdhsa--gfx1250"
+    host = b"host-x86_64-unknown-linux-gnu"
+    head = BUNDLE_MAGIC + struct.pack("<Q", 2)
+    entries = len(head) + 2 * 24 + len(host) + len(triple)
+    bundle = (head + struct.pack("<QQQ", entries, 0, len(host)) + host
+              + struct.pack("<QQQ", entries, len(obj), len(triple))
+              + triple + obj)
+    return _elf({".text": b"\0" * 8, ".hip_fatbin": bundle})
 
 
 def self_test():
@@ -506,15 +627,8 @@ def self_test():
         ("kern.kd", 1, 0x1040, 64), ("kern", 2, 0x2000, 0x20),
         ("helper", 2, 0x2020, 0x10), ("other.kd", 1, 0x1080, 64),
         ("other", 2, 0x2100, 8)])
-    triple = b"hip-amdgcn-amd-amdhsa--gfx1250"
-    host = b"host-x86_64-unknown-linux-gnu"
-    head = BUNDLE_MAGIC + struct.pack("<Q", 2)
-    entries = len(head) + 2 * 24 + len(host) + len(triple)
-    bundle = (head + struct.pack("<QQQ", entries, 0, len(host)) + host
-              + struct.pack("<QQQ", entries, len(obj), len(triple))
-              + triple + obj)
-    exe = _elf({".text": b"\0" * 8, ".hip_fatbin": bundle})
-    binary = Binary("/xmt/bin/xmt-t", exe, lambda _: _TEST_LINE_TABLE)
+    binary = Binary("/xmt/bin/xmt-t", _bundle(obj),
+                    lambda _: _TEST_LINE_TABLE)
     assert binary.kds == {"kern": 0x1040, "other": 0x1080}, binary.kds
     assert len(binary.rows) == 6, binary.rows
 
@@ -580,20 +694,63 @@ def self_test():
     report, _ = cover([("/xmt/bin/xmt-t", ["stale.log"])], binaries,
                       {"stale.log": stale})
     assert report["lines_hit"] == 0 and len(report["problems"]) == 1
+
+    # A code object that was translated on the way to the GPU: kern has
+    # two words more at its start and another in place of its fourth, and
+    # so it and helper are elsewhere. The records are of that code; the
+    # lines are those of the code it was made from.
+    assert word_map((1, 2, 3, 4), (9, 9, 1, 2, 8, 4)) == [0, 0, 0, 1, 2, 3]
+    assert word_map((1, 2, 3), (1, 2, 3, 7)) == [0, 1, 2, 2]
+    kern = struct.pack("<8I", *range(1, 9))
+    helper = struct.pack("<4I", *range(11, 15))
+    moved = struct.pack("<10I", 91, 92, 1, 2, 3, 93, 5, 6, 7, 8)
+    old = _elf({".text": kern + helper}, [
+        ("kern.kd", 1, 0x1040, 64), ("kern", 2, 0x2000, 0x20),
+        ("helper", 2, 0x2020, 0x10)], {".text": 0x2000})
+    new = _elf({".text": moved + helper}, [
+        ("kern.kd", 1, 0x1040, 64), ("kern", 2, 0x3000, 0x28),
+        ("helper", 2, 0x3028, 0x10)], {".text": 0x3000})
+    binary = Binary("/xmt/bin/xmt-t", _bundle(old),
+                    lambda _: _TEST_LINE_TABLE, new)
+    assert binary.original(0x3004) == 0x2000 and \
+        binary.original(0x3014) == 0x200c and \
+        binary.original(0x3028) == 0x2020 and \
+        binary.original(0x3038) is None, binary.translation.maps
+    served = "\n".join([
+        _record("?", 0x800000401040, [[0x1fc0, 1], [0x1fc8, 1], [0x1fd4, 2],
+                                      [0x1fe8, 3]], entry=0x1fc0),
+        # Of a run that nothing translated: laid out as it was built.
+        _record("?", 0x800000401040, [[0xfd0, 4]])])
+    report, _ = cover([("/xmt/bin/xmt-t", ["served.log"])],
+                      {"/xmt/bin/xmt-t": binary}, {"served.log": served},
+                      only=["/src/"])
+    assert report["files"] == {
+        "/src/src/include/xio.h": {"lines": 1, "hit": 1, "missed": []},
+        "/src/tests/micro/cases/xmt-t.hip": {
+            "lines": 4, "hit": 3, "missed": [12]}}, report["files"]
+    assert report["logs"]["served.log"]["foreign_kernels"] == 0
+    assert report["logs"]["served.log"]["resolved_by_layout"] == 2
+
+    # The device code by itself is a binary too.
+    assert device_objects(obj) == [] and device_objects(
+        obj[:0x12] + struct.pack("<H", EM_AMDGPU) + obj[0x14:]) != []
     print("gpu-line-cov: self-test passed")
 
 
 # --------------------------------------------------------------------------
 
 class Paired(argparse.Action):
-    """--binary starts a group; --log adds to the last one."""
+    """--binary starts a group; --log adds to the last one and --loaded
+    says how its binary was loaded."""
 
     def __call__(self, parser, namespace, value, option_string=None):
         pairs = namespace.pairs
         if self.dest == "binary":
             pairs.append((value, []))
         elif not pairs:
-            parser.error("--log needs a --binary before it")
+            parser.error(f"{option_string} needs a --binary before it")
+        elif self.dest == "loaded":
+            namespace.as_loaded[pairs[-1][0]] = value
         else:
             pairs[-1][1].append(value)
 
@@ -611,9 +768,12 @@ def main():
     p = argparse.ArgumentParser(
         prog="gpu-line-cov.py", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.set_defaults(pairs=[])
+    p.set_defaults(pairs=[], as_loaded={})
     p.add_argument("--binary", action=Paired, metavar="BIN",
                    help="a HIP executable; may be repeated")
+    p.add_argument("--loaded", action=Paired, metavar="ELF",
+                   help="the device code of the binary before it as it was "
+                        "loaded, where the runtime translated it")
     p.add_argument("--log", action=Paired, metavar="LOG",
                    help="a pc-coverage.log of the binary before it; may "
                         "be repeated")
@@ -625,11 +785,23 @@ def main():
     p.add_argument("--json", metavar="FILE", help="write the JSON summary")
     p.add_argument("--dwarfdump", metavar="TOOL",
                    help="llvm-dwarfdump to use")
+    p.add_argument("--extract", nargs=2, metavar=("BIN", "OUT"),
+                   help="write the device code object of BIN to OUT")
     p.add_argument("--self-test", action="store_true",
                    help="check this tool against data made up here")
     a = p.parse_args()
     if a.self_test:
         self_test()
+        return
+    if a.extract:
+        try:
+            objs = device_objects(Path(a.extract[0]).read_bytes())
+            if len(objs) != 1:
+                die(f"{a.extract[0]}: {len(objs)} device code objects, "
+                    "want 1")
+            Path(a.extract[1]).write_bytes(objs[0])
+        except OSError as err:
+            die(err)
         return
     if not a.pairs:
         p.error("at least one --binary is needed")
@@ -644,9 +816,11 @@ def main():
     try:
         for path, log_paths in a.pairs:
             if path not in binaries:
+                loaded = a.as_loaded.get(path)
                 binaries[path] = Binary(
                     path, Path(path).read_bytes(),
-                    lambda obj: dwarfdump_line_table(obj, tool))
+                    lambda obj: dwarfdump_line_table(obj, tool),
+                    Path(loaded).read_bytes() if loaded else None)
             for log in log_paths:
                 logs[log] = Path(log).read_text(errors="replace")
     except OSError as err:

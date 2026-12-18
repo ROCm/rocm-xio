@@ -8,8 +8,10 @@
 # vfio-user NVMe controller serving one KV namespace (NSID 1, serial
 # XIO-KV).
 #
-# Two overlays sit on the flavor:
+# Three overlays sit on the flavor:
 #   scripts/test/qemu-tool-images.xml     pinned container images
+#   scripts/test/qemu-tool-coverage.xml   a rocjitsu that records which
+#                                         instructions of a kernel ran
 #   scripts/test/qemu-tool-peer-mmio.xml  x-peer-mmio in place of the
 #                                         pci-mmio-bridge
 #
@@ -17,6 +19,13 @@
 # and optionally fleet lines and environment that vary it. The script is
 # the whole test and runs the same way in any qemu-tool xio guest; each
 # one documents what it leaves out under emulation and why.
+#
+# Every lane also measures line coverage of the library: of host code, which
+# the guest builds instrumented, and of device code, from what the rocjitsu
+# serving each GPU recorded. Both are kept as the artifact
+# coverage-vm-<lane>. The runs on main are what .github/workflows/
+# coverage.yml makes the README's badges from, with the coverage of the
+# tests that need no hardware and of the micro tests.
 
 name: test-vm
 
@@ -26,6 +35,21 @@ permissions:
 on:
   pull_request:
     branches: [main]
+  # For the coverage of main: what changes none of these changes no figure.
+  push:
+    branches: [main]
+    paths:
+      - '**.hip'
+      - '**.cpp'
+      - '**.c'
+      - '**.h'
+      - '**.hpp'
+      - '**.cc'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'tests/**'
+      - 'scripts/test/**'
+      - '.github/workflows/test-vm.yml'
   workflow_dispatch:
     inputs:
       skip-gpu:
@@ -37,7 +61,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Not on main: a run there is what the coverage of that commit is made
+  # from.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test-vm:
@@ -95,6 +121,7 @@ jobs:
           flavor: xio
           xml-overlay: |
             scripts/test/qemu-tool-images.xml
+            scripts/test/qemu-tool-coverage.xml
             scripts/test/qemu-tool-peer-mmio.xml
           fleet: ${{ matrix.fleet }}
           vcpus: 4
@@ -111,10 +138,12 @@ jobs:
             SKIP_GPU=${{ (matrix.gpu && !inputs.skip-gpu) && '0' || '1' }}
             KV_NSID=1
             CTEST_EXCLUDE_EXTRA=${{ matrix.exclude }}
+            XIO_COVERAGE=1
           run: |
             timeout 100m "./scripts/test/vm-guest-test-${XIO_SCRIPT}.sh"
           fetch: |
             rocm-xio/build/Testing/Temporary:ctest-logs
+            rocm-xio/build/coverage:coverage-guest
 
       - name: Keep the logs
         if: always()
@@ -125,4 +154,99 @@ jobs:
             ${{ steps.vm.outputs.fetch-dir }}
             ${{ steps.vm.outputs.logs-dir }}
             ctest-logs
+          if-no-files-found: ignore
+
+      # The device half of the coverage. The rocjitsu serving each of the
+      # guest's GPUs wrote a record of every kernel it ran, with the
+      # instructions that ran, to a file in its own container, and the
+      # guest left the device code of the programs it built:
+      # gpu-line-cov.py looks the one up in the line tables of the other.
+      #
+      # In between, the guest's ROCr translates a code object from gfx1250
+      # revision B0, which the compiler writes, to A0, which the GPU is
+      # (libhsa_hotswap_rocjitsu.so), so the instructions that ran are not
+      # where the compiler put them. rj_pretranslate of the rocjitsu image
+      # makes the same translation, and gpu-line-cov.py takes an address
+      # of the one back to the other (--loaded).
+      #
+      # The records are those of xio-tester, which is what the tests run;
+      # a kernel of another program is found in that program's code.
+      # Nothing here can fail the lane, whose tests have had their say.
+      - name: Work out the coverage
+        if: always()
+        continue-on-error: true
+        run: |
+          guest=$(find coverage-guest -type d -name device | head -n 1)
+          guest=${guest%/device}
+          if [ -z "$guest" ] || [ ! -f "$guest/device/xio-tester" ]; then
+            echo "::warning::The guest left no coverage"
+            exit 0
+          fi
+          mkdir -p coverage-vm pc-coverage
+          cp "$guest/host.lcov" "$guest/host.txt" coverage-vm/ ||
+            echo "::warning::The guest left no coverage of host code"
+
+          image=
+          while read -r name service ref; do
+            case "$service" in rocjitsu-*) ;; *) continue ;; esac
+            image=$ref
+            docker cp \
+              "$name:/var/lib/rocjitsu/pc-coverage/pc-coverage.log" \
+              "pc-coverage/$service.log" || true
+          done < <(docker ps -a --format \
+            '{{.Names}} {{.Label "com.docker.compose.service"}} {{.Image}}')
+
+          # --binary and, where the translation can be made, --loaded.
+          as_loaded() {
+            local name out
+            name=$(basename "$1")
+            mkdir -p "loaded/$name"
+            if [ -n "$image" ]; then
+              docker run --rm --network none -u "$(id -u):$(id -g)" \
+                -v "$PWD/$guest/device:/in:ro" -v "$PWD/loaded/$name:/out" \
+                --entrypoint rj_pretranslate "$image" \
+                --store-root /out "/in/$name" > /dev/null || true
+            fi
+            out=$(find "loaded/$name" -name '*.obj' | head -n 1)
+            args+=(--binary "$1" ${out:+--loaded "$out"})
+          }
+          args=()
+          as_loaded "$guest/device/xio-tester"
+          for log in pc-coverage/*.log; do
+            [ -s "$log" ] && args+=(--log "$log")
+          done
+          for bin in "$guest"/device/*; do
+            [ "$(basename "$bin")" = xio-tester ] || as_loaded "$bin"
+          done
+          # The line tables are read with llvm-dwarfdump, which a runner
+          # has under the name of its version, if it has one.
+          dwarfdump=$(find /usr/bin -name 'llvm-dwarfdump*' | sort -V |
+            tail -n 1)
+          if [ -z "$dwarfdump" ]; then
+            sudo apt-get update > /dev/null
+            sudo apt-get install -y --no-install-recommends llvm > /dev/null
+            dwarfdump=llvm-dwarfdump
+          fi
+          src=$(cat "$guest/source-dir")
+          python3 tests/micro/rocjitsu/gpu-line-cov.py "${args[@]}" \
+            --dwarfdump "$dwarfdump" \
+            --only "$src/src/" --map "$src/=" \
+            --lcov coverage-vm/gpu.lcov --json coverage-vm/gpu.json \
+            > coverage-vm/gpu.txt ||
+            echo "::warning::No coverage of device code was worked out"
+
+          args=()
+          [ -s coverage-vm/host.lcov ] && args+=(--host coverage-vm/host.lcov)
+          [ -s coverage-vm/gpu.lcov ] && args+=(--gpu coverage-vm/gpu.lcov)
+          if [ "${#args[@]}" -gt 0 ]; then
+            python3 scripts/test/coverage-summary.py "${args[@]}" \
+              --markdown "$GITHUB_STEP_SUMMARY" > /dev/null
+          fi
+
+      - name: Keep the coverage
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-vm-${{ matrix.name }}
+          path: coverage-vm
           if-no-files-found: ignore

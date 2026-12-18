@@ -3,9 +3,11 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# Build the rocjitsu image the micro tests run: the CI's rocjitsu image with
-# its `rocjitsu` binary rebuilt from the source with the patches in this
-# directory, and the pc-coverage plugin added beside the plugins it ships.
+# Build the rocjitsu image the micro tests and the VM tests run: the CI's
+# rocjitsu image with its `rocjitsu` binary rebuilt from the source with the
+# patches in this directory, the pc-coverage plugin added beside the plugins
+# it ships, and a config that turns the plugin on for a rocjitsu that
+# something other than xio-micro starts.
 #
 #   tests/micro/rocjitsu/build-image.sh -s ROCM_SYSTEMS -c TOOLCHAIN \
 #     [-b BASE_IMAGE] [-t TAG] [-w DIR] [-r ROCM]
@@ -23,13 +25,25 @@
 #
 # The source is exported from the checkout with `git archive`, so the
 # checkout itself is neither modified nor required to be clean. Nothing is
-# installed on the host, which needs Docker and git. The first build fetches
+# installed on the host, which needs Docker, git and Python. The first build
+# fetches
 # rocjitsu's own dependencies and so needs the network.
 
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 COMMIT=c1beef0
+# The image's gfx1250 config, and the one made from it here: the same GPU
+# with the pc-coverage plugin on and its records in a file. xio-micro
+# writes a config of its own for each run; this one is for qemu-tool, which
+# starts the rocjitsu that serves a VM test's guest and takes a config by
+# its name (scripts/test/qemu-tool-coverage.xml). The name has to start
+# with the generation and an underscore, which is where qemu-tool-action
+# reads the generation of the firmware to make.
+CONFIG_DIR=/usr/local/share/rocjitsu/configs
+CONFIG=gfx1250_mi455x.json
+COVERAGE_CONFIG=gfx1250_mi455x_pc_coverage.json
+COVERAGE_DIR=/var/lib/rocjitsu/pc-coverage
 # The image to derive from and the name the result is pinned by.
 IMAGES=$("$HERE/../xio-micro" images)
 BASE=$(sed -n 's/^rocjitsu-base=//p' <<<"$IMAGES")
@@ -111,14 +125,31 @@ cmake --build /build --parallel "$(nproc)" \
 
 cp "$WORK/build/tools/rocjitsu/rocjitsu" \
   "$WORK/build/librocjitsu_plugin_pc-coverage.so" "$WORK/image/"
+docker run --rm --network none --entrypoint cat "$BASE" \
+  "$CONFIG_DIR/$CONFIG" > "$WORK/image/$CONFIG"
+python3 - "$WORK/image/$CONFIG" "$WORK/image/$COVERAGE_CONFIG" \
+  "$COVERAGE_DIR" <<'EOF'
+import json
+import sys
+
+config = json.load(open(sys.argv[1]))
+config["plugins"] = {"pc-coverage": {}}
+config["sinks"] = {"types": ["file"], "dir": sys.argv[3]}
+with open(sys.argv[2], "w") as out:
+    json.dump(config, out, indent=2)
+    out.write("\n")
+EOF
 # ldconfig, as the base image's own build runs after it installs: whatever
 # resolves a plugin by its soname finds it in the dynamic linker's cache,
-# which was filled before this plugin existed.
+# which was filled before this plugin existed. The directory the records
+# go to is for anyone to write, because qemu-tool runs the container as the
+# user who started the stack.
 cat > "$WORK/image/Dockerfile" <<EOF
 FROM $BASE
 COPY rocjitsu /usr/local/bin/rocjitsu
 COPY librocjitsu_plugin_pc-coverage.so /usr/local/lib/
-RUN ldconfig
+COPY $COVERAGE_CONFIG $CONFIG_DIR/
+RUN ldconfig && mkdir -p $COVERAGE_DIR && chmod 1777 $COVERAGE_DIR
 EOF
 docker build -q -t "$TAG" "$WORK/image" > /dev/null
 
