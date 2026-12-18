@@ -21,7 +21,7 @@ include(XIOGNUCompilerOptions)
 include(XIOSanitizers)
 
 option(XIO_USE_CODE_COVERAGE
-  "Instrument host code for llvm-cov (source-based coverage, clang only)" OFF)
+  "Instrument host code for line coverage (gcov files, clang only)" OFF)
 option(XIO_STRICT_WARNINGS
   "Compile with the strict warning sets of XIO*CompilerOptions.cmake" OFF)
 
@@ -48,49 +48,45 @@ function(xio_add_host_link_options)
     endforeach()
 endfunction()
 
-# Source-based coverage of host code, for scripts/test/coverage-unit.sh.
-# Line coverage of device code comes from the micro tests (tests/micro).
+# Coverage of host code, for scripts/test/coverage-unit.sh and the VM
+# tests: every object gets a .gcno file beside it and every program that
+# runs adds its counts to a .gcda file there, which
+# scripts/test/coverage-gcov.py turns into lcov. Line coverage of device
+# code is measured another way, on the emulated GPU (tests/micro).
+#
+# This is gcov's kind of coverage and not clang's source-based kind
+# (-fprofile-instr-generate), which the clang of ROCm 10.2 cannot build
+# for a HIP source that is compiled with -fgpu-rdc, as all of them here
+# are, and has a static initializer: "unknown special variable with
+# appending linkage: llvm.global_ctors".
 function(xio_add_code_coverage)
     if(NOT XIO_USE_CODE_COVERAGE)
         return()
     endif()
 
-    # Some compilers cannot do it for a source that is built with -fgpu-rdc,
-    # as all of them here are, and has a static initializer: say so now, not
-    # at the third source of the library.
-    include(CheckSourceCompiles)
-    set(CMAKE_REQUIRED_FLAGS
-      "-fgpu-rdc -Xarch_host -fprofile-instr-generate")
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    check_source_compiles(HIP "
-      #include <hip/hip_runtime.h>
-      #include <string>
-      static std::string name = std::string(\"a\") + \"b\";
-      __global__ void kernel(int* p) { p[0] = 1; }
-      int host(int x) { return x > 1 ? (int)name.size() : x; }
-      " XIO_CODE_COVERAGE_COMPILES)
-    if(NOT XIO_CODE_COVERAGE_COMPILES)
-        message(FATAL_ERROR
-          "XIO_USE_CODE_COVERAGE: ${CMAKE_HIP_COMPILER} cannot instrument "
-          "the host code of a HIP source built with -fgpu-rdc (it fails with "
-          "\"unknown special variable with appending linkage: "
-          "llvm.global_ctors\"). The clang of ROCm 7.2 can; the one of ROCm "
-          "10.2 cannot. See docs/how-to/testing.rst.")
-    endif()
-
     add_compile_options(
-      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -fprofile-instr-generate>"
-      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -fcoverage-mapping>")
+      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host --coverage>")
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        add_compile_options(
-          "$<$<COMPILE_LANGUAGE:CXX>:-fprofile-instr-generate>"
-          "$<$<COMPILE_LANGUAGE:CXX>:-fcoverage-mapping>")
+        add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:--coverage>")
     else()
+        # GCC writes the same two files in a form llvm-cov does not read.
         message(WARNING
           "XIO_USE_CODE_COVERAGE: the C++ compiler is not clang, so only HIP "
           "sources are measured. Set CMAKE_CXX_COMPILER to ROCm's clang++.")
     endif()
-    xio_add_host_link_options(-fprofile-instr-generate)
+    xio_add_host_link_options(--coverage)
+endfunction()
+
+# A program that links the library from outside this build, as the examples
+# the integration tests build against an installed copy do, has to link the
+# runtime the library writes its counts with. This puts that in what the
+# library asks of whoever links it, which its exported target carries.
+function(xio_export_code_coverage target)
+    if(XIO_USE_CODE_COVERAGE)
+        target_link_options(${target} INTERFACE
+          "$<$<NOT:$<LINK_LANGUAGE:HIP>>:--coverage>"
+          "$<$<LINK_LANGUAGE:HIP>:SHELL:-Xarch_host --coverage>")
+    endif()
 endfunction()
 
 # The warning sets of XIOClangCompilerOptions.cmake and

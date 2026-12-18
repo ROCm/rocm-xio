@@ -398,6 +398,7 @@ set_source_files_properties(
 
 # Library type controlled by BUILD_SHARED_LIBS
 add_library(rocm-xio ${LIB_SOURCES})
+xio_export_code_coverage(rocm-xio)
 
 # Set compile options for HIP files
 target_compile_options(rocm-xio PRIVATE
