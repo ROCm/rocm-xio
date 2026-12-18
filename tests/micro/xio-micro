@@ -81,12 +81,13 @@ GUEST_REF = ("ghcr.io/sbates130272/qemu-tool-qcow-images"
 # digests. The rocjitsu the tests run is not the CI image as it is: it is
 # that image with the patches of tests/micro/rocjitsu, which give line
 # coverage of device code. rocjitsu/build-image.sh makes it from
-# ROCJITSU_BASE, and names it as it is pinned here.
+# ROCJITSU_BASE, and names it as it is pinned here. The VM tests run the
+# same image (scripts/test/qemu-tool-coverage.xml): move both together.
 ROCJITSU_BASE = ("ghcr.io/sbates130272/"
                  "batesste-ci-images-ubuntu-rocm-rocjitsu"
                  ":20261209.gf1eefd7-rocjitsu.c1beef0")
 IMAGES = {
-    "rocjitsu": "ghcr.io/sbates130272/xio-micro-rocjitsu-cov:c1beef0",
+    "rocjitsu": "ghcr.io/sbates130272/xio-micro-rocjitsu-cov:c1beef0-2",
     "qemu": "ghcr.io/sbates130272/"
             "batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio"
             ":20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c",

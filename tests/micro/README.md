@@ -350,7 +350,8 @@ Rules a case has to follow:
   gives the library, `src/`, apart from the tests' own code: 675 of 4423 lines
   (15.3%) on 2026-12-17, and 57.6% of lines with `tests/micro/`. Only `xmt-sdma`
   links library sources, so most of `src/` is not in these binaries at all;
-  `scripts/test/coverage-unit.sh` measures it from the unit tests.
+  the tests that need no hardware and the VM tests measure it
+  (`docs/how-to/testing.rst`).
 - **Race detector.** rocjitsu's race plugin and wait checking are on in the
   `local` tier. 0 findings on 2026-12-11; `report --fail-on-race` fails on one.
 - **Instruction rules.** `instruction-rules.txt` names instructions a kernel
@@ -503,7 +504,8 @@ qemu-tool-action only to prepare the runner (`/dev/kvm`, oras, zstd): the action
 boots full guest images and waits for SSH, and a micro VM has neither.
 `.github/workflows/coverage.yml` takes `coverage/host.lcov` and
 `coverage/gpu.lcov` from the results of a run on `main` for the coverage badges
-of the top README.
+of the top README, which also count what the tests that need no hardware and the
+VM tests run.
 
 <!-- References -->
 

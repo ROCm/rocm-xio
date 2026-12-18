@@ -6,10 +6,11 @@ SPDX-License-Identifier: MIT -->
 
 Line coverage of GPU device code needs two things the CI's rocjitsu image
 (`c1beef0`) does not have: a record of which instructions of a kernel ran, and
-execution plugins in the mode that serves a micro VM. This directory carries
-both as patches, a script that builds a rocjitsu image with them, and the tool
-that turns the record into source-line coverage. The image the micro tests run
-is the one that script builds.
+execution plugins in the mode that serves a VM. This directory carries both as
+patches, a script that builds a rocjitsu image with them, and the tool that
+turns the record into source-line coverage. The image the micro tests run is the
+one that script builds, and so is the one the VM tests run
+(`scripts/test/qemu-tool-coverage.xml`).
 
 | File                                              | What                 |
 | ------------------------------------------------- | -------------------- |
@@ -72,7 +73,16 @@ result is the CI's rocjitsu image (`rocjitsu-base` of `xio-micro images`) with
 `/usr/local/bin/rocjitsu` replaced by the patched build and
 `librocjitsu_plugin_pc-coverage.so` added to `/usr/local/lib`, followed by
 `ldconfig`. Everything else in the image, `librocjitsu.so` and the plugins it
-shipped with included, is that image's build. A first build takes about three
+shipped with included, is that image's build.
+
+The image also gets a config, `gfx1250_mi455x_pc_coverage.json`: its own
+`gfx1250_mi455x.json` with the plugin on and the records written to
+`/var/lib/rocjitsu/pc-coverage/pc-coverage.log`. `xio-micro` writes a config of
+its own for each rocjitsu it starts and does not use this one. It is for
+qemu-tool, which starts the rocjitsu that serves a VM test's guest and takes a
+config by its name.
+
+A first build takes about three
 minutes on 32 cores and needs the network for rocjitsu's own dependencies; later
 ones reuse the build tree under `-w`.
 
@@ -101,6 +111,30 @@ python3 tests/micro/rocjitsu/gpu-line-cov.py \
   --only /src/ --map /src=$PWD \
   --lcov gpu.info --json gpu.json
 ```
+
+`--loaded ELF`, after a `--binary`, is for a runtime that translates a code
+object on its way to the GPU, as ROCr's hotswap does in a qemu-tool guest: from
+gfx1250 revision B0, which the compiler writes, to A0. The records are then of
+the translated code, whose functions are at other addresses and of other
+lengths, while the line table is still of the code as compiled. ELF is the
+translated code object, which `rj_pretranslate` of the rocjitsu image makes from
+the one `--extract` takes out of a binary:
+
+```bash
+python3 tests/micro/rocjitsu/gpu-line-cov.py --extract build/xio-tester in/obj
+docker run --rm --network none -u "$(id -u):$(id -g)" \
+  -v "$PWD/in:/in:ro" -v "$PWD/out:/out" --entrypoint rj_pretranslate \
+  "$(tests/micro/xio-micro images | sed -n 's/^rocjitsu=//p')" \
+  --store-root /out /in/obj
+python3 tests/micro/rocjitsu/gpu-line-cov.py \
+  --binary in/obj --loaded out/gfx1250-b0-a0/v1/*.obj \
+  --log pc-coverage.log --lcov gpu.info
+```
+
+The tool matches a record against the translated code and takes each address
+back to the compiled code by aligning the two versions of a function on their
+32-bit words. The micro tests' own guest has no translator, so their records
+need none of this. `.github/workflows/test-vm.yml` does it for every lane.
 
 The binaries have to be compiled with a device line table (`-Xarch_device -g`),
 which leaves the device code itself unchanged. The tool needs `llvm-dwarfdump`,
