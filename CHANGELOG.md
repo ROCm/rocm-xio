@@ -27,19 +27,23 @@
   waits on a flag in one does not hold back the others; the channels of a pair
   share its SDMA engine. In Python, `create_host_queue` takes `num_channels`
   and returns the highest channel index, and `get_host_channel_count` is new.
-- Code coverage of `src/`, as two badges in `README.md`.
-  `-DXIO_USE_CODE_COVERAGE=ON` instruments host code for `llvm-cov`;
-  `scripts/test/coverage-unit.sh` builds with it, runs the tests that need no
-  hardware and exports their line coverage, and
-  `scripts/test/coverage-summary.py` merges that with what the micro tests
-  measure of host code and, on the emulated GPU, of device code.
+- Code coverage of `src/`, as two badges in `README.md`: of host code and of
+  device code, from the tests that need no hardware, the VM tests and the micro
+  tests together. `-DXIO_USE_CODE_COVERAGE=ON` instruments host code
+  (`--coverage`), and `scripts/test/coverage-gcov.py` makes lcov of what a run
+  leaves: `scripts/test/coverage-unit.sh` for the tests that need no hardware,
+  and each VM lane for what its guest runs. Device code is measured on the
+  emulated GPU, by the rocjitsu that serves it.
+  `scripts/test/coverage-summary.py` merges them and leaves out the paths in
+  `scripts/test/coverage-exclude.txt`: the BNXT and mlx5 RDMA providers, which
+  no test without their hardware can run.
 - Sanitizer builds of host code that work: `-DXIO_USE_SANITIZERS=ON` (address,
   leak and undefined behaviour) and `-DXIO_USE_THREAD_SANITIZER=ON`, with every
   report fatal. The options existed and did nothing. CI runs the tests that
   need no hardware under each.
-- CI fails when code coverage falls under a floor: 15% of the host lines of
-  `src/` from the tests that need no hardware, and 85% of its device lines
-  from the micro tests.
+- CI fails when code coverage falls under a floor: 16% of the host lines of
+  `src/` from the tests that need no hardware, and 85% of the device lines of
+  the micro tests' kernels.
 
 ### Changed
 

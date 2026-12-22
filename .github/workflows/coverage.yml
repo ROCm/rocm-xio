@@ -10,13 +10,18 @@
 # (scripts/test/coverage-unit.sh). It fails when that is below
 # MIN_UNIT_LINE_COVERAGE, a floor a little under what is measured, so that
 # the figure cannot slide: raise it as tests are added. test-micro.yml has
-# the floor for device code.
+# the floor for the device code of the micro tests.
 #
-# On main, the summary job merges it with what the micro tests measured
-# (test-micro.yml: host code of what they link, and device code on the
-# emulated GPU), and the badges job writes the two figures to the branch
-# `badges`, as files shields.io reads. Nothing is published unless the
-# unit job passed, so a badge keeps the last figures that met the floor.
+# On main, the summary job merges it with what two other workflows
+# measured for the same commit, and the badges job writes the two figures
+# to the branch `badges`, as files shields.io reads:
+#   test-vm.yml     each lane: the host code of what the guest runs, and
+#                   the device code of the kernels it runs on the emulated
+#                   GPU
+#   test-micro.yml  the host code of what the micro tests link, and the
+#                   device code of their kernels
+# Nothing is published unless the unit job passed and both of those ran on
+# this src/, so a badge keeps the last figures that were whole.
 # docs/how-to/testing.rst says what the figures mean.
 
 name: coverage
@@ -64,10 +69,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Host lines of src/ that the tests that need no hardware run: 15.6% on
-  # 2026-12-18, 1869 of 11966. About 490 more lines that no test runs
-  # would bring it under 15%.
-  MIN_UNIT_LINE_COVERAGE: 15
+  # Host lines of src/ that the tests that need no hardware run: 17.2% on
+  # 2026-12-18, 1716 of 9999. About 720 more lines that no test runs would
+  # bring it under 16%.
+  MIN_UNIT_LINE_COVERAGE: 16
 
 jobs:
   unit:
@@ -84,9 +89,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # llvm-20 for llvm-profdata and llvm-cov: this ROCm ships neither,
-      # and Ubuntu's read the profiles its clang writes. The script takes
-      # the first pair that does.
+      # llvm-20 for llvm-cov: this ROCm ships none, and Ubuntu's reads
+      # the counts its clang writes. coverage-gcov.py takes the first that
+      # does.
       - name: Install dependencies
         run: |
           apt-get update
@@ -132,7 +137,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      actions: read # the runs and the artifacts of test-micro
+      actions: read # the runs and the artifacts of the other workflows
     outputs:
       publish: ${{ steps.merge.outputs.publish }}
     env:
@@ -149,63 +154,88 @@ jobs:
           name: coverage-unit
           path: unit
 
-      # test-micro runs for the same push when it touches what the micro
-      # tests compile, and takes longer than the unit job: wait for it, so
-      # that both halves are of this commit. Then take the last run that
-      # passed on main, which is that one or, when this push did not start
-      # one, the one before.
+      # test-micro and test-vm run for the same push when it touches what
+      # they compile, and take longer than the unit job: wait for them, so
+      # that every part is of this commit. Then take from each the last
+      # run that passed on main, which is that one or, when this push did
+      # not start one, the one before.
       #
-      # The two halves are merged by line number, so they have to be of
-      # the same src/. A run of an older commit is used only when src/ has
-      # not changed since: test-micro runs for every push that changes it,
+      # The parts are merged by line number, so they have to be of the
+      # same src/. A run of an older commit is used only when src/ has not
+      # changed since: both workflows run for every push that changes it,
       # so that is so unless the last such run failed.
-      - name: Fetch the coverage of the micro tests
-        id: micro
+      - name: Fetch the coverage of the micro tests and of the VM tests
+        id: others
         run: |
-          run=$(gh run list --workflow test-micro.yml --commit "$GITHUB_SHA" \
-            --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-          if [ -n "$run" ]; then
-            timeout 45m gh run watch "$run" --interval 30 > /dev/null || true
+          # usable_run WORKFLOW: the id of the run to take coverage from,
+          # or nothing and a warning.
+          usable_run() {
+            local workflow=$1 run found sha
+            run=$(gh run list --workflow "$workflow" --commit "$GITHUB_SHA" \
+              --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            if [ -n "$run" ]; then
+              # Both waits have to fit in this job's hour.
+              timeout 25m gh run watch "$run" --interval 30 > /dev/null ||
+                true
+            fi
+            found=$(gh run list --workflow "$workflow" --branch main \
+              --status success --limit 1 --json databaseId,headSha \
+              --jq '.[0] | "\(.databaseId // "") \(.headSha // "")"')
+            run=${found%% *}
+            sha=${found##* }
+            if [ -z "$run" ]; then
+              echo "::warning::No run of ${workflow} has passed on main" >&2
+              return 1
+            fi
+            if [ "$sha" != "$GITHUB_SHA" ]; then
+              git fetch --quiet --depth 1 origin "$sha"
+              if ! git diff --quiet FETCH_HEAD HEAD -- src; then
+                echo "::warning::The last run of ${workflow} that passed" \
+                  "on main is of ${sha}, and src/ has changed since" >&2
+                return 1
+              fi
+            fi
+            echo "$run"
+          }
+          if ! micro=$(usable_run test-micro.yml) ||
+              ! vm=$(usable_run test-vm.yml); then
+            echo "::warning::The badges are left as they are"
+            exit 0
           fi
-          found=$(gh run list --workflow test-micro.yml --branch main \
-            --status success --limit 1 --json databaseId,headSha \
-            --jq '.[0] | "\(.databaseId // "") \(.headSha // "")"')
-          run=${found%% *}
-          sha=${found##* }
-          if [ -z "$run" ] || ! gh run download "$run" \
-              --name test-micro-results --dir micro ||
-              [ ! -f micro/coverage/host.lcov ]; then
-            echo "::warning::No coverage from test-micro on main: the" \
+          if ! gh run download "$micro" --name test-micro-results \
+              --dir micro || [ ! -f micro/coverage/host.lcov ]; then
+            echo "::warning::Run ${micro} of test-micro left no coverage:" \
+              "the badges are left as they are"
+            exit 0
+          fi
+          if ! gh run download "$vm" --pattern 'coverage-vm-*' --dir vm ||
+              ! ls vm/*/host.lcov > /dev/null 2>&1; then
+            echo "::warning::Run ${vm} of test-vm left no coverage: the" \
               "badges are left as they are"
             exit 0
           fi
-          if [ "$sha" != "$GITHUB_SHA" ]; then
-            git fetch --quiet --depth 1 origin "$sha"
-            if ! git diff --quiet FETCH_HEAD HEAD -- src; then
-              echo "::warning::The last test-micro run that passed on main" \
-                "is of ${sha}, and src/ has changed since: the badges are" \
-                "left as they are"
-              exit 0
-            fi
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "whole=true" >> "$GITHUB_OUTPUT"
 
       # No floor here: the unit job of this run and the micro tests of
-      # this src/ each met theirs.
+      # this src/ each met theirs. The micro tests' host coverage is of
+      # clang's other kind, which counts lines differently, so it only
+      # adds to the lines the others have (--host-hits).
       - name: Merge
         id: merge
-        if: steps.micro.outputs.run != ''
+        if: steps.others.outputs.whole == 'true'
         run: |
-          gpu=()
-          if [ -f micro/coverage/gpu.lcov ]; then
-            gpu=(--gpu micro/coverage/gpu.lcov)
-          else
-            echo "::warning::test-micro measured no GPU line coverage"
-          fi
-          python3 scripts/test/coverage-summary.py \
-            --host unit/unit.lcov \
-            --host micro/coverage/host.lcov \
-            "${gpu[@]}" \
+          args=(--host unit/unit.lcov --host-hits micro/coverage/host.lcov)
+          for lcov in vm/*/host.lcov; do
+            args+=(--host "$lcov")
+          done
+          for lcov in micro/coverage/gpu.lcov vm/*/gpu.lcov; do
+            if [ -s "$lcov" ]; then
+              args+=(--gpu "$lcov")
+            else
+              echo "::warning::No coverage of device code in ${lcov}"
+            fi
+          done
+          python3 scripts/test/coverage-summary.py "${args[@]}" \
             --badges badges-out \
             --markdown "$GITHUB_STEP_SUMMARY"
           echo "publish=true" >> "$GITHUB_OUTPUT"

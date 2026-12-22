@@ -1,0 +1,19 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: MIT
+#
+# Paths that scripts/test/coverage-summary.py leaves out of the coverage
+# figures, one to a line, as the start of a path in the repository.
+#
+# The figures are of what CI can run: the tests that need no hardware, the
+# micro tests and the VM tests, whose guest has an emulated GPU, NVMe
+# drives and a Pensando-compatible RDMA NIC. Code for a device none of
+# them has cannot be run there, and counting it would put a ceiling under
+# 100% on the figure that no test could lift. It is still tested, on the
+# hardware itself (docs/how-to/testing.rst).
+
+# The Broadcom BNXT (Thor 2) RDMA provider.
+src/endpoints/rdma-ep/bnxt/
+
+# The Mellanox ConnectX (mlx5) RDMA provider.
+src/endpoints/rdma-ep/mlx5/

@@ -10,8 +10,8 @@
 [![VM SPDK](https://github.com/ROCm/rocm-xio/actions/workflows/test-vm-spdk.yml/badge.svg)](https://github.com/ROCm/rocm-xio/actions/workflows/test-vm-spdk.yml)
 [![Micro tests](https://github.com/ROCm/rocm-xio/actions/workflows/test-micro.yml/badge.svg)](https://github.com/ROCm/rocm-xio/actions/workflows/test-micro.yml)
 
-[![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FROCm%2Frocm-xio%2Fbadges%2Fcoverage.json)](https://github.com/ROCm/rocm-xio/actions/workflows/coverage.yml)
-[![GPU coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FROCm%2Frocm-xio%2Fbadges%2Fcoverage-gpu.json)](https://github.com/ROCm/rocm-xio/actions/workflows/coverage.yml)
+[![Host Code Cov.](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FROCm%2Frocm-xio%2Fbadges%2Fcoverage.json)](https://github.com/ROCm/rocm-xio/actions/workflows/coverage.yml)
+[![GPU Code Cov.](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FROCm%2Frocm-xio%2Fbadges%2Fcoverage-gpu.json)](https://github.com/ROCm/rocm-xio/actions/workflows/coverage.yml)
 
 [![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)](INSTALL.md)
 [![ROCm](https://img.shields.io/badge/ROCm-supported-green.svg)](https://rocm.docs.amd.com)
