@@ -41,9 +41,11 @@ RUN apt-get update && \
       amdrocm-llvm${ROCM_VERSION}=${ROCM_PKG_VERSION} \
       amdrocm-runtime${ROCM_VERSION}=${ROCM_PKG_VERSION} \
       amdrocm-base${ROCM_VERSION}=${ROCM_PKG_VERSION} \
-      amdrocm-sysdeps${ROCM_VERSION}=${ROCM_PKG_VERSION} && \
-    cd /tmp && \
-    apt-get download amdrocm-runtime-dev${ROCM_VERSION}=${ROCM_PKG_VERSION} && \
+      amdrocm-sysdeps${ROCM_VERSION}=${ROCM_PKG_VERSION}
+
+# apt-get download writes to the working directory.
+WORKDIR /tmp
+RUN apt-get download amdrocm-runtime-dev${ROCM_VERSION}=${ROCM_PKG_VERSION} && \
     dpkg-deb -x amdrocm-runtime-dev${ROCM_VERSION}_*.deb / && \
     rm -f /tmp/*.deb
 
