@@ -17,8 +17,7 @@ Why additive (a flag, not a new endpoint)
 -----------------------------------------
 
 KV reuses the entire ``nvme-ep`` machinery verbatim --- admin queue creation,
-doorbells (incl. the deprecated ``--pci-mmio-bridge`` path), PRP/value-buffer
-allocation
+doorbells, PRP/value-buffer allocation
 (host **and** VRAM/P2PDMA via ``--memory-mode 8``), CQ polling, and the endpoint
 registry/dispatch. The only delta is the **SQE encoding** and reading the
 returned value length from the completion. So KV is a ``driveEndpointKv()``
@@ -86,16 +85,6 @@ Files touched
 - ``src/tester/xio-cli-options.cpp`` --- ``--kv-op``, ``--key``, ``--keys``,
   ``--value-size``.
 
-.. deprecated::
-
-   ``--pci-mmio-bridge`` is deprecated and will be removed once all supported
-   rocjitsu images include QEMU ``vram-dev`` wiring (``--nvme-vram-vfio-index``).
-   When ``hipHostRegisterIoMemory`` succeeds on the NVMe BAR (detected
-   automatically), the GPU writes doorbells directly via the GPU VMID mapping
-   and ``--pci-mmio-bridge`` is rejected with an error.  The bridge is retained
-   only for backward compatibility with older rocjitsu images that lack
-   ``vram-dev`` support.
-
 Usage
 -----
 
@@ -132,7 +121,7 @@ per op (the manifest is cycled in ``--infinite`` mode).
    xio-tester nvme-ep --controller /dev/nvme0 --kv-op retrieve \
        --keys shard0 shard1 shard2 shard3 \
        --batch-size 4 --value-size 4096 --data-buffer-size 16384 \
-       --read-io 1 --pci-mmio-bridge
+       --read-io 4
 
 ``--read-io`` (retrieve) / ``--write-io`` (store) must be non-zero --- they gate
 the allocation of the value buffer the op reads into / sources from.
@@ -141,21 +130,19 @@ The value buffer must hold ``batch-size * value-size`` bytes (each in-flight key
 needs its own slot); ``run()`` validates this. A single ``--key`` continues to
 use the serial path at ``--batch-size 1``.
 
-``scripts/test/stage3_kv_wavefront_gpu.sh`` runs this end-to-end against the
-SPDK kvdev_rados target: it batched-Stores a key manifest, batched-Retrieves it
-(host
-buffer and VRAM/P2PDMA), and ``rados stat``\ s every object. The SPDK kvdev
-target needs no changes for the batched path --- the NVMf KV handler is async
-with per-command request context, and the rados backend uses librados aio, so
-the manifest's commands are genuinely concurrent in flight.
+The ``nvme-kv-wavefront-*`` CTest tests run this in the ``nvme-ep-kv`` job of
+the ``test-vm`` workflow, against the SPDK controller of the guest: a manifest
+of four keys stored in one batch, then retrieved into a host buffer and into
+VRAM. The SPDK kvdev target needs no changes for the batched path --- the NVMf
+KV handler is async with per-command request context, so the manifest's
+commands are genuinely concurrent in flight.
 
 Reference target: SPDK kvdev over RADOS
 ---------------------------------------
 
 The KV path targets any conformant NVMe-KV controller that exposes a CSI=KV
-namespace. The bundled ``scripts/test/stage2_kv_rados_gpu.sh`` exercises it
-end-to-end against one such target --- an SPDK vfio-user **NVMe-KV** subsystem
-backed by Ceph RADOS --- and runs a GPU Store+Retrieve:
+namespace. One such target is an SPDK vfio-user **NVMe-KV** subsystem backed by
+Ceph RADOS, set up with:
 
 .. code-block:: text
 

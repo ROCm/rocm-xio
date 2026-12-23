@@ -115,7 +115,6 @@ int test_fill_rc_qp_init_attr() {
 int test_make_backend_config_host_queues() {
   xio::XioEndpointConfig config;
   config.memoryMode = 0;
-  config.pciMmioBridge = true;
 
   xio::rdma_ep::RdmaEpConfig rdma;
   rdma.provider = xio::rdma_ep::Provider::IONIC;
@@ -138,7 +137,6 @@ int test_make_backend_config_host_queues() {
   ASSERT_TRUE(backend.pcie_relaxed_ordering);
   ASSERT_EQ(backend.traffic_class, 6);
   ASSERT_TRUE(!backend.loopback);
-  ASSERT_TRUE(backend.pci_mmio_bridge);
   ASSERT_EQ(backend.queue_mem, xio::rdma_ep::QueueMemMode::HOST_COHERENT);
   ASSERT_STREQ(backend.hca_list, "rocm-rdma-ionic0");
   return 0;

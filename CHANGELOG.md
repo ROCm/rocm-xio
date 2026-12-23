@@ -139,6 +139,19 @@
 
 - `rdma-ep`: `Backend::cpu_loopback_smoke_test()`, the CPU verbs loopback
   that stood in for the GPU path on an emulated GPU.
+- The pci-mmio-bridge: a QEMU device and a kernel-module thread that carried
+  a GPU's doorbell to a controller QEMU emulates. Gone are the
+  `--pci-mmio-bridge` option of `xio-tester`,
+  `XioEndpointConfig::pciMmioBridge`,
+  `rdma_ep::BackendConfig::pci_mmio_bridge`, `xio::genPciMmioBridgeCmd` and the
+  other bridge functions of `xio.h`, and the ioctls
+  `ROCM_XIO_GET_MMIO_BRIDGE_SHADOW_BUFFER`, `ROCM_XIO_SETUP_NVME_RELAY` and
+  `ROCM_XIO_TEARDOWN_NVME_RELAY`. A kernel rings a doorbell with a store to the
+  device's BAR. On an emulated GPU that store reaches a controller in the same
+  guest through QEMU's `vfio-user-pci.x-peer-mmio`. A passed-through GPU can no
+  longer ring a controller that QEMU emulates: pass the controller through too.
+  `scripts/test/stage2_kv_rados_gpu.sh`, `stage3_kv_wavefront_gpu.sh` and
+  `tests/manual/kv-doorbell`, which needed the bridge, are removed as well.
 
 ### Limitations
 

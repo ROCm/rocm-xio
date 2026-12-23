@@ -124,10 +124,7 @@ int test_config_defaults() {
 
   ASSERT_EQ(cfg.bufferParams.bufferSize, (size_t)(1024 * 1024));
 
-  ASSERT_TRUE(!cfg.doorbellParams.usePciMmioBridge);
-  ASSERT_EQ(cfg.doorbellParams.mmioBridgeBdf, 0x0020);
   ASSERT_EQ(cfg.doorbellParams.nvmeTargetBdf, 0x0030);
-  ASSERT_EQ(cfg.doorbellParams.shadowBufferVirt, nullptr);
   ASSERT_EQ(cfg.doorbellParams.nvmeBar0Gpu, nullptr);
   return 0;
 }

@@ -55,7 +55,6 @@ struct BackendConfig {
   bool loopback{true};               /**< Connect the QP to itself. */
   DestInfo remote{};                 /**< Remote peer for non-loopback. */
   const char* hca_list{nullptr};     /**< Optional HCA include/exclude list. */
-  bool pci_mmio_bridge{false};       /**< Route doorbells through bridge. */
   QueueMemMode queue_mem{QueueMemMode::HOST_COHERENT}; /**< Queue memory. */
 };
 

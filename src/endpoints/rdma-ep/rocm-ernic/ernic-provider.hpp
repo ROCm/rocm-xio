@@ -45,11 +45,6 @@ struct ernic_device_sq : public ernic_device_wq {
   uint32_t uar_qp_offset;
   uint32_t qpn;
   uint32_t qp_handle;
-  /* pci-mmio-bridge doorbell routing */
-  void* mmio_bridge_shadow;
-  uint32_t ernic_target_bdf;
-  bool use_mmio_bridge;
-  uint32_t uar_bar_offset;
   volatile int32_t* sq_ring_prod_tail;
 } __attribute__((packed));
 

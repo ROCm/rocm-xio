@@ -40,7 +40,6 @@ xio_add_script_test(
     "MEMORY_MODE=0"
     "WRITE_IO=4"
     "LFSR_SEED=0x1234"
-    "USE_PCI_MMIO_BRIDGE=0"
     "XIO_TESTER=${_xio_tester}"
 )
 
@@ -55,7 +54,6 @@ xio_add_script_test(
     "WRITE_IO=4"
     "LFSR_SEED=0x5678"
     "BASE_LBA=1024"
-    "USE_PCI_MMIO_BRIDGE=0"
     "XIO_TESTER=${_xio_tester}"
 )
 
@@ -70,16 +68,12 @@ xio_add_script_test(
     "WRITE_IO=4"
     "LFSR_SEED=0x9abc"
     "BASE_LBA=1024"
-    "USE_PCI_MMIO_BRIDGE=0"
     "XIO_TESTER=${_xio_tester}"
 )
 
-# --- Direct-doorbell (rocjitsu + local-vram-fix QEMU) smoke tests -----------
-# Direct xio-tester invocations via the smoke wrapper; the full
-# data-verification script takes 5+ minutes on rocjitsu because
-# s_sleep(1) in the GPU kernel translates to ~1ms nanosleep, making
-# each NVMe I/O slow.  These smoke tests confirm the direct BAR0 doorbell
-# path (via QEMU vram-dev wiring) is functional.
+# --- Direct-doorbell smoke test ---------------------------------------------
+# One read through the smoke wrapper: a kernel's store to the drive's BAR0
+# reaches the drive.
 
 xio_add_script_test(
   NAME nvme-smoke-host-mem-direct-doorbell
@@ -93,23 +87,6 @@ xio_add_script_test(
     --access-pattern sequential
     --lbas-per-io 1
   ENVIRONMENT
-    "USE_PCI_MMIO_BRIDGE=0"
-    "XIO_TESTER=${_xio_tester}"
-)
-
-# Negative test: --pci-mmio-bridge must be rejected when GPU-direct BAR0
-# doorbell is available (QEMU vram-dev wiring detected).
-xio_add_script_test(
-  NAME nvme-smoke-pci-mmio-bridge-rejected
-  SCRIPT ${_smoke_wrapper}
-  LABELS hardware nvme smoke negative rocjitsu
-  TIMEOUT 60
-  ARGS
-    --memory-mode 0
-    --read-io 1
-  ENVIRONMENT
-    "USE_PCI_MMIO_BRIDGE=1"
-    "EXPECT_FAIL=1"
     "XIO_TESTER=${_xio_tester}"
 )
 
@@ -327,7 +304,6 @@ xio_add_script_test(
     "BLOCKS_PER_CMD=32"
     "LFSR_SEED=0xCAFE"
     "BASE_LBA=2048"
-    "USE_PCI_MMIO_BRIDGE=0"
     "XIO_TESTER=${_xio_tester}"
 )
 
@@ -350,7 +326,6 @@ xio_add_script_test(
     "BLOCKS_PER_CMD=20"
     "LFSR_SEED=0xD001"
     "BASE_LBA=2048"
-    "USE_PCI_MMIO_BRIDGE=0"
     "XIO_TESTER=${_xio_tester}"
 )
 
@@ -366,7 +341,6 @@ xio_add_script_test(
     "BLOCKS_PER_CMD=20"
     "LFSR_SEED=0xD002"
     "BASE_LBA=2048"
-    "USE_PCI_MMIO_BRIDGE=0"
     "XIO_TESTER=${_xio_tester}"
 )
 
@@ -664,7 +638,7 @@ xio_add_script_test(
 #
 # Label convention additions:
 #   kv  - exercises the NVMe Key-Value command set
-#   gpu - requires a working KFD agent (XIO_FORCE_PCI_MMIO_BRIDGE path)
+#   gpu - requires a working KFD agent
 #
 # Value size is capped at 65536 bytes by the wrapper, well below the
 # 131072-byte vfio-user transport ceiling, to leave headroom for PRP
@@ -692,8 +666,7 @@ xio_add_script_test(
   ENVIRONMENT "XIO_TESTER=${_xio_tester}"
 )
 
-# Smoke: store then retrieve, VRAM buffer (mode 8). GPU doorbell via
-# pci-mmio-bridge; requires a KFD agent.
+# Smoke: store then retrieve, VRAM buffer (mode 8). Requires a KFD agent.
 xio_add_script_test(
   NAME nvme-kv-store-mode8
   SCRIPT ${_kv_wrapper}
@@ -712,8 +685,7 @@ xio_add_script_test(
   ENVIRONMENT "XIO_TESTER=${_xio_tester}"
 )
 
-# Verify: extended store run (16 I/Os), host buffer. Batch-size 1 avoids the
-# concurrent-KV wavefront path which is not yet proved on vfio-user + pci-mmio-bridge.
+# Verify: extended store run (16 I/Os), host buffer, a command at a time.
 xio_add_script_test(
   NAME nvme-kv-roundtrip-batch-mode0
   SCRIPT ${_kv_wrapper}

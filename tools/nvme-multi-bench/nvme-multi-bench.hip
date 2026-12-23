@@ -142,7 +142,6 @@ static int setup_queue(QueueCtx& q, int queue_id, size_t bs,
 
   /* Doorbell */
   q.doorbell = {};
-  q.doorbell.usePciMmioBridge = false;
   q.doorbell.nvmeBar0Gpu = q.bar0_gpu;
   q.doorbell.nvmeTargetBdf = q.nvme_bdf;
   q.doorbell.doorbellOffset = doorbellBase + (q.queue_id * 2) * doorBellStride;

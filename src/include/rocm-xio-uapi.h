@@ -73,9 +73,6 @@ extern "C" {
 /** @brief Remove a registered data-buffer mapping. */
 #define ROCM_XIO_UNREGISTER_BUFFER                                             \
   _IOW(ROCM_XIO_IOC_MAGIC, 9, struct rocm_xio_unregister_buffer_req)
-/** @brief Map the PCI MMIO bridge shadow buffer into userspace. */
-#define ROCM_XIO_GET_MMIO_BRIDGE_SHADOW_BUFFER                                 \
-  _IOWR(ROCM_XIO_IOC_MAGIC, 10, struct rocm_xio_mmio_bridge_shadow_req)
 /** @brief Allocate physically contiguous coherent queue memory. */
 #define ROCM_XIO_ALLOC_CONTIG_QUEUE                                            \
   _IOWR(ROCM_XIO_IOC_MAGIC, 11, struct rocm_xio_alloc_contig_req)
@@ -85,28 +82,6 @@ extern "C" {
 /** @brief Resolve per-page DMA addresses of a registered VRAM buffer. */
 #define ROCM_XIO_GET_BUFFER_PAGES                                              \
   _IOWR(ROCM_XIO_IOC_MAGIC, 16, struct rocm_xio_get_buffer_pages_req)
-/**
- * @brief Start the in-kernel NVMe doorbell relay thread.
- *
- * The relay thread polls the GPU-written ring buffer (ring_gpa, same format as
- * the pci-mmio-bridge ring) and writes NVMe doorbell values directly to the
- * target device BAR0 via ioremap.  This replaces the QEMU pci-mmio-bridge for
- * rocjitsu emulated GPUs where GPU stores reach guest RAM but not QEMU's
- * address_space_read path fast enough.
- *
- * @param ring_gpa  Guest physical address of the ring buffer (4096 bytes).
- * @param nvme_bdf  NVMe controller BDF in ROCM_XIO_BDF encoding.
- */
-#define ROCM_XIO_SETUP_NVME_RELAY                                              \
-  _IOW(ROCM_XIO_IOC_MAGIC, 17, struct rocm_xio_nvme_relay_req)
-/** @brief Stop the in-kernel NVMe doorbell relay thread. */
-#define ROCM_XIO_TEARDOWN_NVME_RELAY _IO(ROCM_XIO_IOC_MAGIC, 18)
-
-struct rocm_xio_nvme_relay_req {
-  __u64 ring_gpa; /**< Guest PA of the 4096-byte ring buffer. */
-  __u32 nvme_bdf; /**< NVMe BDF (ROCM_XIO_BDF encoding). */
-  __u32 reserved;
-};
 /**
  * @brief Quiesce I/O on an NVMe namespace request_queue while a
  *        rocm-xio-owned NVMe I/O queue pair is being created and
@@ -229,13 +204,6 @@ struct rocm_xio_get_buffer_pages_req {
   __u32 max_pages;  /**< Capacity of the page_addrs array. */
   __u32 num_pages;  /**< Output: number of pages written. */
   __u32 reserved;   /**< Reserved for ABI alignment; must be zero. */
-};
-
-/** @brief MMIO bridge shadow buffer mapping (GET_MMIO_BRIDGE_SHADOW_BUFFER). */
-struct rocm_xio_mmio_bridge_shadow_req {
-  __u32 bridge_bdf;  /**< PCI MMIO bridge device BDF (ROCM_XIO_BDF encoding). */
-  __u64 shadow_gpa;  /**< Output guest-physical shadow buffer address. */
-  __u64 shadow_size; /**< Output shadow buffer size in bytes. */
 };
 
 /** @brief Contiguous queue allocation (ALLOC_CONTIG_QUEUE). */

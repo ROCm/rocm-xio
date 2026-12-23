@@ -4,8 +4,7 @@ Run the same guest the `test-vm` workflow runs: qemu-tool's `xio` fleet with
 the two overlays in `scripts/test/`. The guest has two rocjitsu emulated
 gfx1250 GPUs, two rocm-ernic RDMA NICs, QEMU's own NVMe drive and an SPDK
 vfio-user NVMe controller serving one KV namespace (NSID 1, serial `XIO-KV`).
-GPU doorbells reach the NVMe BARs through QEMU's `x-peer-mmio`; the
-pci-mmio-bridge is no longer used.
+GPU doorbells reach the NVMe BARs through QEMU's `x-peer-mmio`.
 
 ## 1. Install qemu-tool
 

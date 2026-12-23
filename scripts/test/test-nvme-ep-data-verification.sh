@@ -23,7 +23,6 @@ BLOCKS_PER_CMD="${BLOCKS_PER_CMD:-8}"
 QUEUE_LENGTH="${QUEUE_LENGTH:-1024}"
 DATA_BUFFER_SIZE="${DATA_BUFFER_SIZE:-1048576}"
 MEMORY_MODE="${MEMORY_MODE:-0}"
-USE_PCI_MMIO_BRIDGE="${USE_PCI_MMIO_BRIDGE:-1}"
 
 XIO_TESTER="${XIO_TESTER:-./build/xio-tester}"
 TEMP_DIR="${TEMP_DIR:-/tmp/nvme-ep-test}"
@@ -61,7 +60,6 @@ if [ $# -lt 1 ]; then
     echo "  WRITE_IO           Write I/O count (default: 4)"
     echo "  BLOCKS_PER_CMD     LBAs per command (default: 8)"
     echo "  MEMORY_MODE        0=host, 8=device (default: 0)"
-    echo "  USE_PCI_MMIO_BRIDGE  0=no, 1=yes (default: 1)"
     exit 1
 fi
 
@@ -75,14 +73,12 @@ while [[ $# -gt 0 ]]; do
         --read-io|-r) READ_IO="$2"; shift 2 ;;
         --write-io|-w) WRITE_IO="$2"; shift 2 ;;
         --iterations|-i) WRITE_IO="$2"; shift 2 ;;
-        --no-pci-mmio-bridge) USE_PCI_MMIO_BRIDGE="0"; shift ;;
         --help|-h)
             echo "Usage: $0 <nvme-controller> [OPTIONS]"
             echo "  --seed, -s <seed>       LFSR seed"
             echo "  --base-lba, -b <lba>    Starting LBA"
             echo "  --read-io, -r <num>     Read I/O count"
             echo "  --write-io, -w <num>    Write I/O count"
-            echo "  --no-pci-mmio-bridge    Disable MMIO bridge"
             exit 0 ;;
         *)
             echo -e "${RED}Error: Unknown option $1${NC}"
@@ -188,9 +184,6 @@ test_device() {
         write_cmd="$write_cmd --write-io $WRITE_IO"
     fi
     write_cmd="$write_cmd --controller $controller"
-    if [ "$USE_PCI_MMIO_BRIDGE" = "1" ]; then
-        write_cmd="$write_cmd --pci-mmio-bridge"
-    fi
     write_cmd="$write_cmd --queue-length $QUEUE_LENGTH"
     write_cmd="$write_cmd --lfsr-seed $LFSR_SEED"
     write_cmd="$write_cmd --base-lba $BASE_LBA"
@@ -305,15 +298,13 @@ test_device "$NVME_DEVICE" || test_result=$?
 exec 1>&3 2>&4
 exec 3>&- 4>&-
 
-pci_mmio_status=$([ "$USE_PCI_MMIO_BRIDGE" = "1" ] \
-    && echo "pci-mmio" || echo "direct")
 mem_mode_status=$([ "$MEMORY_MODE" = "8" ] \
     && echo "device-mem" || echo "host-mem")
 test_params="seed=$LFSR_SEED base_lba=$BASE_LBA"
 test_params="$test_params read=$READ_IO"
 test_params="$test_params write=$WRITE_IO"
 test_params="$test_params blocks=$BLOCKS_PER_CMD"
-test_params="$test_params $pci_mmio_status $mem_mode_status"
+test_params="$test_params $mem_mode_status"
 
 if [ $test_result -eq 0 ]; then
     echo -e "${GREEN}PASS${NC}: $test_params" >&2

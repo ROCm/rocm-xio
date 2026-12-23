@@ -137,8 +137,7 @@ via ``vfio-pci``. Both devices must be bound to
 ``nvme``
 --------
 
-Passes the GPU and an NVMe controller through. Enables the
-PCI MMIO bridge for GPU-direct NVMe access. The NVMe
+Passes the GPU and an NVMe controller through. The NVMe
 controller must be bound to ``vfio-pci``.
 
 ``ernic``

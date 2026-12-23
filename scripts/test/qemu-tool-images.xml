@@ -13,9 +13,9 @@
   Every ref is a dated <date>.g<ci-commit> tag from the CI images publish, as
   mirrored on GHCR (same digests as Docker Hub's).
   Bump them together, never to :latest. The QEMU is the -peer-mmio
-  variant: QEMU's vfio-user-pci with x-peer-mmio, which replaces the
-  pci-mmio-bridge. The SPDK is upstream SPDK with the target-side NVMe-KV
-  series, so a plain namespace add serves KV.
+  variant: QEMU's vfio-user-pci with x-peer-mmio. The SPDK is upstream
+  SPDK with the target-side NVMe-KV series, so a plain namespace add
+  serves KV.
 -->
 <fleet xmlns="http://qemu-tool/fleet/1.0">
   <qemu-ref>ghcr.io/sbates130272/batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio:20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c</qemu-ref>

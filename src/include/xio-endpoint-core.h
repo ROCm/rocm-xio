@@ -79,12 +79,11 @@ struct XioSubstepStats {
  * configuration structures via the endpointConfig pointer.
  */
 struct XioEndpointConfig {
-  unsigned iterations = 128;  /**< Operations or loop iterations to run. */
-  unsigned numThreads = 1;    /**< GPU work-items or endpoint queues. */
-  long long delayNs = 0;      /**< Optional inter-operation delay in ns. */
-  unsigned memoryMode = 0;    /**< XIO_MEM_MODE_* queue and data flags. */
-  bool verbose = false;       /**< Enable endpoint-specific verbose logs. */
-  bool pciMmioBridge = false; /**< Route MMIO doorbells through bridge. */
+  unsigned iterations = 128; /**< Operations or loop iterations to run. */
+  unsigned numThreads = 1;   /**< GPU work-items or endpoint queues. */
+  long long delayNs = 0;     /**< Optional inter-operation delay in ns. */
+  unsigned memoryMode = 0;   /**< XIO_MEM_MODE_* queue and data flags. */
+  bool verbose = false;      /**< Enable endpoint-specific verbose logs. */
 
   unsigned long long int* startTimes = nullptr; /**< Per-op start times. */
   unsigned long long int* endTimes = nullptr;   /**< Per-op end times. */

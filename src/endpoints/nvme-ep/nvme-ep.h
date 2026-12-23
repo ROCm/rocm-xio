@@ -93,39 +93,13 @@ struct nvmeIoParams {
 /**
  * NVMe doorbell parameters for controller notification
  *
- * Contains doorbell configuration supporting both PCI MMIO bridge mode
- * and direct BAR0 access. At least one mode must be configured.
+ * A kernel rings a doorbell with a store to the controller's BAR0, which is
+ * mapped for the GPU.
  */
-/**
- * One pending doorbell request posted by the GPU kernel for the CPU relay.
- * The GPU writes this from device code; the CPU relay thread reads it and
- * writes to the pci-mmio-bridge ring using a CPU store (which immediately
- * reaches the memfd that QEMU polls).
- */
-struct nvmePendingRelay {
-  volatile uint32_t offset; /**< BAR0 register offset (e.g. 0x1008 = SQ1TDBL).
-                             */
-  volatile uint32_t value;  /**< New doorbell value. */
-  volatile uint32_t ready;  /**< 1 = GPU filled this slot, 0 = consumed. */
-  volatile uint32_t _pad;
-};
-
-/** Depth of the pending relay ring (must be power of two). */
-#define NVME_RELAY_DEPTH 64U
-
 struct nvmeDoorbellParams {
   uint32_t doorbellOffset; /**< Doorbell register offset within BAR0. */
   uint32_t nvmeTargetBdf;  /**< NVMe target device in ROCM_XIO_BDF encoding. */
-  void* shadowBufferVirt;  /**< PCI MMIO bridge shadow buffer pointer. */
   void* nvmeBar0Gpu;       /**< GPU-accessible BAR0 pointer. */
-  bool usePciMmioBridge;   /**< Use bridge mode instead of direct BAR0. */
-  /** CPU relay ring: GPU posts here; CPU relay thread drains it. */
-  nvmePendingRelay* relayRing;  /**< NVME_RELAY_DEPTH entries (posix_memalign).
-                                 */
-  volatile uint32_t* relayHead; /**< CPU-side consumer index (posix_memalign).
-                                 */
-  volatile uint32_t* relayTail; /**< GPU-side producer index (posix_memalign).
-                                 */
 };
 
 /**
@@ -270,8 +244,7 @@ __host__ __device__ static inline const uint64_t* prpListPagePhysForSlot(
  *                 configuration, operation counts, access pattern,
  *                 test pattern seed, and batchSize.
  * @param doorbellParams Doorbell configuration for notifying the
- *                       NVMe controller. Supports PCI MMIO bridge
- *                       and direct BAR0 access.
+ *                       NVMe controller through its BAR0.
  * @param bufferParams Data buffer configuration for read/write
  *                     operations. Each SQE in a batch uses a
  *                     separate buffer region (offset b*xfer_size)
@@ -842,8 +815,7 @@ __host__ __device__ static inline void calculatePrps(uint64_t bufferAddr,
 }
 
 /**
- * Ring NVMe doorbell with support for both PCI MMIO bridge and direct BAR0
- * modes
+ * Ring an NVMe doorbell with a store to the controller's BAR0
  *
  * @param value Doorbell value to write (sq_tail for SQ, cq_head for CQ)
  * @param doorbellParams Doorbell configuration parameters
@@ -1031,10 +1003,7 @@ struct nvmeEpConfig {
 
   /** @brief Host-side doorbell options mirrored into nvmeDoorbellParams. */
   struct {
-    bool usePciMmioBridge;  /**< Route doorbells through PCI MMIO bridge. */
-    uint32_t mmioBridgeBdf; /**< Bridge BDF in ROCM_XIO_BDF encoding. */
     uint32_t nvmeTargetBdf; /**< NVMe target BDF in ROCM_XIO_BDF encoding. */
-    void* shadowBufferVirt; /**< Mapped MMIO bridge shadow buffer. */
     void* nvmeBar0Gpu;      /**< GPU-accessible pointer to NVMe BAR0. */
   } doorbellParams;         /**< Doorbell routing configuration. */
 
@@ -1051,8 +1020,7 @@ struct nvmeEpConfig {
     : controller(""), queueId(0), queueLength(64), numQueues(1),
       queuesCreated(false), wavefrontSize(0), queueInfo{}, doorbellAddr(0),
       sqBaseAddr(0), cqBaseAddr(0), sqSize(0), cqSize(0), ioParams{},
-      bufferParams{1024 * 1024},
-      doorbellParams{false, 0x0020, 0x0030, nullptr, nullptr} {
+      bufferParams{1024 * 1024}, doorbellParams{0x0030, nullptr} {
     ioParams.accessPattern = "random";
     ioParams.lbaSize = 512;
     ioParams.baseLba = 0;

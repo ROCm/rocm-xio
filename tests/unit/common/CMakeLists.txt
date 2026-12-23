@@ -75,13 +75,6 @@ xio_add_test(
 )
 
 xio_add_test(
-  NAME test-pci-mmio-bridge
-  SOURCE test-pci-mmio-bridge.hip
-  LABELS unit common
-  TIMEOUT 30
-)
-
-xio_add_test(
   NAME test-tcp-exchange-layout
   SOURCE test-tcp-exchange-layout.hip
   LABELS unit common

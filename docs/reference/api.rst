@@ -72,17 +72,7 @@ Memory and Buffer Management
 Doorbell and MMIO
 ^^^^^^^^^^^^^^^^^
 
-.. doxygenstruct:: xio::pci_mmio_bridge_ring_meta
-   :members:
-   :undoc-members:
-
-.. doxygenstruct:: xio::pci_mmio_bridge_command
-   :members:
-   :undoc-members:
-
 .. doxygenfunction:: xio::mapPciBar
-
-.. doxygenfunction:: xio::genPciMmioBridgeCmd
 
 Device Helpers
 ^^^^^^^^^^^^^^
@@ -240,10 +230,6 @@ Kernel Module IOCTL Structures
    :undoc-members:
 
 .. doxygenstruct:: rocm_xio_register_buffer_req
-   :members:
-   :undoc-members:
-
-.. doxygenstruct:: rocm_xio_mmio_bridge_shadow_req
    :members:
    :undoc-members:
 

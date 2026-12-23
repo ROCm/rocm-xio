@@ -281,40 +281,6 @@ void Backend::ernic_initialize_gpu_qp() {
   host_qp_->ernic_sq_.buf = (char*)ernic_qp_->sq_buf + sysconf(_SC_PAGESIZE);
   host_qp_->ernic_sq_.sq_ring_prod_tail = (volatile int32_t*)ernic_qp_->sq_buf;
 
-  {
-    char res_path[256];
-    snprintf(res_path, sizeof(res_path),
-             "/sys/class/infiniband/%s/device/resource",
-             ibv.get_device_name(device_));
-    FILE* rf = fopen(res_path, "r");
-    unsigned long bar2_base = 0;
-    if (rf) {
-      unsigned long s, e, f;
-      fscanf(rf, "%lx %lx %lx", &s, &e, &f);
-      fscanf(rf, "%lx %lx %lx", &s, &e, &f);
-      fscanf(rf, "%lx %lx %lx", &bar2_base, &e, &f);
-      fclose(rf);
-    }
-    if (bar2_base && ernic_qp_->uar_mmap_offset >= bar2_base) {
-      uint64_t bar_off64 = (ernic_qp_->uar_mmap_offset - bar2_base) +
-                           ernic_qp_->uar_qp_offset;
-      if (bar_off64 > UINT32_MAX) {
-        fprintf(stderr,
-                "rdma_ep::ernic: UAR BAR2 offset "
-                "0x%lx exceeds 32-bit range, "
-                "MMIO bridge disabled\n",
-                (unsigned long)bar_off64);
-      } else {
-        host_qp_->ernic_sq_.uar_bar_offset = (uint32_t)bar_off64;
-        fprintf(stderr,
-                "rdma_ep::ernic: UAR BAR2 offset=0x%x "
-                "(mmap=0x%lx, bar2=0x%lx, qp_off=0x%x)\n",
-                host_qp_->ernic_sq_.uar_bar_offset,
-                (unsigned long)ernic_qp_->uar_mmap_offset, bar2_base,
-                ernic_qp_->uar_qp_offset);
-      }
-    }
-  }
   host_qp_->ernic_sq_.depth = ernic_qp_->sq_depth;
   host_qp_->ernic_sq_.wqe_size = ernic_qp_->sq_wqe_size;
   host_qp_->ernic_sq_.qpn = qp_->qp_num;
@@ -346,76 +312,6 @@ void Backend::ernic_initialize_gpu_qp() {
     }
     host_qp_->ernic_sq_.uar_ptr = static_cast<volatile uint32_t*>(dev_uar);
     host_qp_->ernic_sq_.uar_qp_offset = ernic_qp_->uar_qp_offset;
-  }
-
-  if (config_.pci_mmio_bridge) {
-    uint32_t bridge_bdf = 0;
-    int bret = xio::detectPciMmioBridgeBdf(&bridge_bdf);
-    if (bret != 0) {
-      fprintf(stderr,
-              "rdma_ep::ernic: "
-              "xio::detectPciMmioBridgeBdf failed: %d\n",
-              bret);
-    } else {
-      void* shadow_cpu = nullptr;
-      bret = xio::mapMmioBridgeShadowBuffer(bridge_bdf, &shadow_cpu);
-      if (bret != 0 || !shadow_cpu) {
-        fprintf(stderr,
-                "rdma_ep::ernic: "
-                "xio::mapMmioBridgeShadowBuffer failed: %d\n",
-                bret);
-      } else {
-        const size_t shadow_size = 8192;
-        void* shadow_gpu = nullptr;
-        int rreg = xio::registerMmioBridgeShadowBufferForGpu(shadow_cpu,
-                                                             shadow_size,
-                                                             &shadow_gpu);
-        if (rreg != 0 || !shadow_gpu) {
-          fprintf(stderr,
-                  "rdma_ep::ernic: "
-                  "registerMmioBridgeShadowBufferForGpu "
-                  "failed: %d\n",
-                  rreg);
-        } else {
-          char sysfs_link[256];
-          snprintf(sysfs_link, sizeof(sysfs_link),
-                   "/sys/class/infiniband/%s/device",
-                   ibv.get_device_name(device_));
-          char link_buf[256];
-          ssize_t llen = readlink(sysfs_link, link_buf, sizeof(link_buf) - 1);
-          uint32_t ernic_bdf = 0;
-          if (llen > 0) {
-            link_buf[llen] = '\0';
-            const char* p = strrchr(link_buf, '/');
-            if (p)
-              p++;
-            else
-              p = link_buf;
-            unsigned dom = 0, b = 0, d = 0, f = 0;
-            if (sscanf(p, "%x:%x:%x.%x", &dom, &b, &d, &f) == 4)
-              ernic_bdf = ((uint32_t)dom << 16) | (b << 8) | (d << 3) | f;
-          }
-
-          if (ernic_bdf == 0 || host_qp_->ernic_sq_.uar_bar_offset == 0) {
-            fprintf(stderr,
-                    "rdma_ep::ernic: pci-mmio-bridge "
-                    "cannot enable: ernic_bdf=0x%08x, "
-                    "uar_bar_offset=0x%x "
-                    "(sysfs resolution failed)\n",
-                    ernic_bdf, host_qp_->ernic_sq_.uar_bar_offset);
-          } else {
-            host_qp_->ernic_sq_.use_mmio_bridge = true;
-            host_qp_->ernic_sq_.mmio_bridge_shadow = shadow_gpu;
-            host_qp_->ernic_sq_.ernic_target_bdf = ernic_bdf;
-            fprintf(stderr,
-                    "rdma_ep::ernic: pci-mmio-bridge "
-                    "enabled (bridge=0x%08x, "
-                    "ernic=0x%08x, shadow=%p)\n",
-                    bridge_bdf, ernic_bdf, shadow_gpu);
-          }
-        }
-      }
-    }
   }
 
   host_qp_->lkey_ = 0;

@@ -147,8 +147,7 @@ The ``--memory-mode`` CLI option (0--15) controls placement:
 - Bit 0 (``XIO_MEM_MODE_SQ_DEVICE``): submission queue in VRAM
 - Bit 1 (``XIO_MEM_MODE_CQ_DEVICE``): completion queue in VRAM
 - Bit 2 (``XIO_MEM_MODE_DOORBELL_DEVICE``): reserved. Defined in
-  ``xio.h`` but not read by any endpoint implementation. The NVMe
-  endpoint routes doorbells via ``--pci-mmio-bridge`` instead.
+  ``xio.h`` but not read by any endpoint implementation.
 - Bit 3 (``XIO_MEM_MODE_DATA_DEVICE``): data buffer in VRAM
 
 When a bit is **set**, the corresponding buffer is allocated with
@@ -161,10 +160,9 @@ NVMe-EP memory mode
 Bits 0, 1, and 3 are honored independently. The SQ and CQ are
 allocated by ``createQueue()`` based on bits 0 and 1. Bit 2
 (``XIO_MEM_MODE_DOORBELL_DEVICE``) is defined but not read by the
-NVMe implementation; doorbell routing is controlled by the
-``--pci-mmio-bridge`` CLI flag (mapped to
-``XioEndpointConfig::pciMmioBridge``) instead. Data buffers use bit 3
-for host vs. device P2PDMA allocation.
+NVMe implementation: a kernel rings a doorbell with a store to the
+controller's BAR0. Data buffers use bit 3 for host vs. device P2PDMA
+allocation.
 
 RDMA-EP memory mode
 ^^^^^^^^^^^^^^^^^^^^

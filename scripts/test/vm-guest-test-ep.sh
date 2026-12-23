@@ -15,7 +15,7 @@
 #     KFD device (gfx1250 via rocjitsu vfio-user).
 #   - sdma-ep-p2p integration example build and single-GPU run attempt.
 #
-# No NVMe, RDMA, or pci-mmio-bridge hardware is needed.
+# No NVMe or RDMA hardware is needed.
 #
 # Environment variables:
 #   SRC_DIR       rocm-xio source tree (default: ~/rocm-xio)
