@@ -114,13 +114,7 @@ __device__ void Ops::ring_doorbell(QueuePair& qp, uint32_t slot_idx) {
   uint32_t val = (qp.ernic_sq_.qp_handle & 0x00FFFFFF) | ERNIC_UAR_QP_SEND;
   __threadfence_system();
 
-  if (qp.ernic_sq_.use_mmio_bridge && qp.ernic_sq_.mmio_bridge_shadow) {
-    xio::genPciMmioBridgeCmd(qp.ernic_sq_.mmio_bridge_shadow,
-                             static_cast<uint16_t>(
-                               qp.ernic_sq_.ernic_target_bdf),
-                             2, qp.ernic_sq_.uar_bar_offset, val,
-                             PCI_MMIO_BRIDGE_CMD_WRITE, 4);
-  } else if (qp.ernic_sq_.uar_ptr) {
+  if (qp.ernic_sq_.uar_ptr) {
     volatile uint32_t* db = qp.ernic_sq_.uar_ptr +
                             (qp.ernic_sq_.uar_qp_offset / 4);
     __hip_atomic_store(const_cast<uint32_t*>(db), val, __ATOMIC_SEQ_CST,

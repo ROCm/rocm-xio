@@ -55,7 +55,6 @@ struct BackendConfig {
   bool loopback{true};               /**< Connect the QP to itself. */
   DestInfo remote{};                 /**< Remote peer for non-loopback. */
   const char* hca_list{nullptr};     /**< Optional HCA include/exclude list. */
-  bool pci_mmio_bridge{false};       /**< Route doorbells through bridge. */
   QueueMemMode queue_mem{QueueMemMode::HOST_COHERENT}; /**< Queue memory. */
 };
 
@@ -196,13 +195,6 @@ public:
   /** Slots posted but not yet completed. */
   uint64_t devx_host_outstanding() const;
 #endif
-
-  /**
-   * @brief CPU-side ibverbs RDMA WRITE loopback for rocjitsu emulated GPU.
-   * Only available when GDA_IONIC is enabled (requires libibverbs-dev).
-   * Uses ibv_post_send + ibv_poll_cq without any GPU kernel involvement.
-   */
-  int cpu_loopback_smoke_test(int iterations, int transfer_size);
 
   /**
    * @brief Connect the QP to a remote peer in non-loopback mode.

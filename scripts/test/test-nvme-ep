@@ -3,7 +3,12 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# Run a series of tests against one real and one emulated NVMe device
+# Run a series of tests against one real and one emulated NVMe device.
+#
+# A GPU kernel rings a doorbell with a store to the controller's BAR0.
+# For a controller QEMU emulates, that store arrives only from an
+# emulated GPU (vfio-user-pci.x-peer-mmio=on). With a passed-through
+# GPU, set NVME_EMUL=none.
 
 # Don't use set -e so all tests run even if one fails
 
@@ -96,7 +101,7 @@ FAILED_TESTS=()
 if [ "$SKIP_EMULATED" = "false" ]; then
     seed1=$(openssl rand -hex 2)
     if run_test "${NVME_EMUL_SHORT}_host_mem" \
-        "${NVME_EMUL_SHORT} host-mem write=1 seed=0x${seed1} pci-mmio" \
+        "${NVME_EMUL_SHORT} host-mem write=1 seed=0x${seed1}" \
         bash -c "WRITE_IO=1 MEMORY_MODE=0 LFSR_SEED=0x${seed1} \
           ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_EMUL}"; then
         ((TESTS_PASSED++))
@@ -108,7 +113,7 @@ if [ "$SKIP_EMULATED" = "false" ]; then
     # Test emulated NVMe with device memory
     seed2=$(openssl rand -hex 2)
     if run_test "${NVME_EMUL_SHORT}_device_mem" \
-        "${NVME_EMUL_SHORT} device-mem write=2 seed=0x${seed2} base_lba=1024 pci-mmio" \
+        "${NVME_EMUL_SHORT} device-mem write=2 seed=0x${seed2} base_lba=1024" \
         bash -c "WRITE_IO=2 MEMORY_MODE=8 LFSR_SEED=0x${seed2} BASE_LBA=1024 \
           ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_EMUL}"; then
         ((TESTS_PASSED++))
@@ -120,7 +125,7 @@ if [ "$SKIP_EMULATED" = "false" ]; then
     # Test emulated NVMe with device memory and queues
     seed3=$(openssl rand -hex 2)
     if run_test "${NVME_EMUL_SHORT}_device_mem_queues" \
-        "${NVME_EMUL_SHORT} device-mem-queues write=2 seed=0x${seed3} base_lba=1024 pci-mmio" \
+        "${NVME_EMUL_SHORT} device-mem-queues write=2 seed=0x${seed3} base_lba=1024" \
         bash -c "WRITE_IO=2 MEMORY_MODE=11 LFSR_SEED=0x${seed3} BASE_LBA=1024 \
           ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_EMUL}"; then
         ((TESTS_PASSED++))
@@ -134,7 +139,7 @@ fi
 if [ "$SKIP_PASSTHROUGH" = "false" ]; then
     seed4=$(openssl rand -hex 2)
     if run_test "${NVME_REAL_SHORT}_host_mem" \
-        "${NVME_REAL_SHORT} host-mem write=1 seed=0x${seed4} base_lba=4096 pci-mmio" \
+        "${NVME_REAL_SHORT} host-mem write=1 seed=0x${seed4} base_lba=4096" \
         bash -c "WRITE_IO=1 MEMORY_MODE=0 LFSR_SEED=0x${seed4} BASE_LBA=4096 \
           ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_REAL}"; then
         ((TESTS_PASSED++))
@@ -146,7 +151,7 @@ if [ "$SKIP_PASSTHROUGH" = "false" ]; then
     # Test passthrough NVMe with device memory
     seed5=$(openssl rand -hex 2)
     if run_test "${NVME_REAL_SHORT}_device_mem" \
-        "${NVME_REAL_SHORT} device-mem write=2 seed=0x${seed5} pci-mmio" \
+        "${NVME_REAL_SHORT} device-mem write=2 seed=0x${seed5}" \
         bash -c "WRITE_IO=2 MEMORY_MODE=8 LFSR_SEED=0x${seed5} \
           ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_REAL}"; then
         ((TESTS_PASSED++))
@@ -158,50 +163,13 @@ if [ "$SKIP_PASSTHROUGH" = "false" ]; then
     # Test passthrough NVMe with device memory and queues
     seed6=$(openssl rand -hex 2)
     if run_test "${NVME_REAL_SHORT}_device_mem_queues" \
-        "${NVME_REAL_SHORT} device-mem-queues write=2 seed=0x${seed6} pci-mmio" \
+        "${NVME_REAL_SHORT} device-mem-queues write=2 seed=0x${seed6}" \
         bash -c "WRITE_IO=2 MEMORY_MODE=11 LFSR_SEED=0x${seed6} \
           ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_REAL}"; then
         ((TESTS_PASSED++))
     else
         ((TESTS_FAILED++))
         FAILED_TESTS+=("${NVME_REAL_SHORT}_device_mem_queues")
-    fi
-
-    # Test passthrough NVMe with host memory (direct doorbell)
-    seed7=$(openssl rand -hex 2)
-    if run_test "${NVME_REAL_SHORT}_host_mem_direct" \
-        "${NVME_REAL_SHORT} host-mem write=1 seed=0x${seed7} direct" \
-        bash -c "WRITE_IO=1 USE_PCI_MMIO_BRIDGE=0 MEMORY_MODE=0 \
-          LFSR_SEED=0x${seed7} \
-          ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_REAL}"; then
-        ((TESTS_PASSED++))
-    else
-        ((TESTS_FAILED++))
-        FAILED_TESTS+=("${NVME_REAL_SHORT}_host_mem_direct")
-    fi
-
-    # Test passthrough NVMe with device memory (direct doorbell)
-    seed8=$(openssl rand -hex 2)
-    if run_test "${NVME_REAL_SHORT}_device_mem_direct" \
-        "${NVME_REAL_SHORT} device-mem write=2 seed=0x${seed8} direct" \
-        bash -c "WRITE_IO=2 USE_PCI_MMIO_BRIDGE=0 MEMORY_MODE=8 LFSR_SEED=0x${seed8} \
-          ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_REAL}"; then
-        ((TESTS_PASSED++))
-    else
-        ((TESTS_FAILED++))
-        FAILED_TESTS+=("${NVME_REAL_SHORT}_device_mem_direct")
-    fi
-
-    # Test passthrough NVMe with device memory and queues (direct doorbell)
-    seed9=$(openssl rand -hex 2)
-    if run_test "${NVME_REAL_SHORT}_device_mem_direct_queues" \
-        "${NVME_REAL_SHORT} device-mem-queues write=2 seed=0x${seed9} direct" \
-        bash -c "WRITE_IO=2 USE_PCI_MMIO_BRIDGE=0 MEMORY_MODE=11 LFSR_SEED=0x${seed9} \
-          ./scripts/test/test-nvme-ep-data-verification.sh ${NVME_REAL}"; then
-        ((TESTS_PASSED++))
-    else
-        ((TESTS_FAILED++))
-        FAILED_TESTS+=("${NVME_REAL_SHORT}_device_mem_direct_queues")
     fi
 fi
 

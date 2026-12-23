@@ -12,8 +12,8 @@
 #   scripts/test/qemu-tool-images.xml     pinned container images
 #   scripts/test/qemu-tool-coverage.xml   a rocjitsu that records which
 #                                         instructions of a kernel ran
-#   scripts/test/qemu-tool-peer-mmio.xml  x-peer-mmio in place of the
-#                                         pci-mmio-bridge
+#   scripts/test/qemu-tool-peer-mmio.xml  x-peer-mmio, by which a GPU
+#                                         kernel's store reaches a drive
 #
 # A matrix entry is an endpoint script, scripts/test/vm-guest-test-<script>.sh,
 # and optionally fleet lines and environment that vary it. The script is

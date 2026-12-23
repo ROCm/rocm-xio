@@ -68,7 +68,7 @@ add_custom_target(vm-rdma-ep
 # -------------------------------------------------
 add_custom_target(vm-nvme-ep
   COMMAND ssh ${_vm_ssh_opts} ${_vm_host}
-    "cd ${_vm_xio_dir} && sudo HSA_FORCE_FINE_GRAIN_PCIE=1 NVME_EMUL=/dev/rocm-xio-nvme-emul NVME_REAL=/dev/rocm-xio-nvme-microchip ./scripts/test/test-nvme-ep"
+    "cd ${_vm_xio_dir} && sudo HSA_FORCE_FINE_GRAIN_PCIE=1 NVME_EMUL=none NVME_REAL=/dev/rocm-xio-nvme-microchip ./scripts/test/test-nvme-ep"
   COMMENT "Running nvme-ep test suite inside VM"
   USES_TERMINAL
   VERBATIM

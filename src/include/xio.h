@@ -86,20 +86,6 @@
 /** @brief Use the default host allocation policy. */
 #define XIO_HOST_MEM_DEFAULT 0x8
 
-/** @brief PCI MMIO bridge no-op command. */
-#define PCI_MMIO_BRIDGE_CMD_NOP 0
-/** @brief PCI MMIO bridge write command. */
-#define PCI_MMIO_BRIDGE_CMD_WRITE 1
-/** @brief PCI MMIO bridge read command. */
-#define PCI_MMIO_BRIDGE_CMD_READ 2
-
-/** @brief PCI MMIO bridge command has not completed. */
-#define PCI_MMIO_BRIDGE_STATUS_PENDING 0
-/** @brief PCI MMIO bridge command completed successfully. */
-#define PCI_MMIO_BRIDGE_STATUS_COMPLETE 1
-/** @brief PCI MMIO bridge command completed with an error. */
-#define PCI_MMIO_BRIDGE_STATUS_ERROR 2
-
 #include "xio-endpoint-core.h"
 
 // Export free functions and types declared below when building
@@ -415,17 +401,6 @@ struct NvmeDevicePath {
  */
 __host__ int resolveNvmeDevicePath(const char* device_path, uint32_t nsid,
                                    NvmeDevicePath* resolved);
-
-/**
- * @brief Detect PCI MMIO bridge BDF by scanning PCI sysfs.
- *
- * Looks for Vendor ID 0x1b36 and Device ID 0x0015. Errors
- * out if zero or more than one bridge is found.
- *
- * @param bdf_out Output BDF in ROCM_XIO_BDF encoding (uint32_t).
- * @return 0 on success, negative error code on failure.
- */
-__host__ int detectPciMmioBridgeBdf(uint32_t* bdf_out);
 
 /**
  * @brief Detect PCI BDF from a device file path.
@@ -807,8 +782,7 @@ __host__ int registerMemoryForGpu(void* host_ptr, size_t size, const char* name,
  * @note Both @p src and @p dst must be 8-byte aligned.
  *       All queue slot allocators in rocm-xio satisfy
  *       this (NVMe SQE slots are 64 B, RDMA WQE slots
- *       are >= 16 B, PCI MMIO bridge slots are at a
- *       16 B-aligned base).
+ *       are >= 16 B).
  * @note On host builds the fence is a no-op and the
  *       stores are volatile 8-byte stores, in order,
  *       which is what MMIO needs.
@@ -1087,64 +1061,6 @@ __host__ __device__ static inline void ringDoorbellFenced(void* base_addr,
 }
 
 /**
- * @brief PCI MMIO Bridge ring metadata
- *        (matches QEMU device).
- */
-struct pci_mmio_bridge_ring_meta {
-  uint32_t producer_idx; /**< Next command slot produced by the GPU. */
-  uint32_t consumer_idx; /**< Next command slot consumed by the bridge. */
-  uint32_t queue_depth;  /**< Number of command entries in the ring. */
-  uint32_t reserved;     /**< Reserved for ABI alignment; must be zero. */
-} __attribute__((packed));
-
-/**
- * @brief PCI MMIO Bridge command structure
- *        (matches QEMU device).
- */
-struct pci_mmio_bridge_command {
-  uint16_t target_bdf; /**< Target bus:device:function (no domain; QEMU
-                          protocol). */
-  uint8_t target_bar;  /**< Target BAR number. */
-  uint8_t reserved1;   /**< Reserved padding; must be zero. */
-  uint32_t offset;     /**< Byte offset within the target BAR. */
-  uint64_t value;      /**< Write value or read result. */
-  uint8_t command;     /**< PCI_MMIO_BRIDGE_CMD_* command code. */
-  uint8_t size;        /**< Transfer size in bytes: 1, 2, 4, or 8. */
-  uint8_t status;      /**< PCI_MMIO_BRIDGE_STATUS_* completion code. */
-  uint8_t reserved2;   /**< Reserved padding; must be zero. */
-  uint32_t sequence;   /**< Monotonic command sequence number. */
-} __attribute__((packed));
-
-/**
- * @brief Map PCI MMIO bridge shadow buffer via kmod.
- * @param bridge_bdf Bridge BDF in ROCM_XIO_BDF encoding.
- * @param virt_addr Output mapped virtual address.
- * @return 0 on success, negative error code on failure.
- */
-__host__ int mapMmioBridgeShadowBuffer(uint32_t bridge_bdf, void** virt_addr);
-/** @brief Allocate shadow ring from heap for rocjitsu (flat GPU aperture). */
-__host__ int allocMmioBridgeShadowBufferRocjitsu(uint32_t bridge_bdf,
-                                                 size_t size, void** virt_addr);
-/** @brief Write the override GPA to the bridge's config register. */
-__host__ int writeBridgeOverrideGpa(uint32_t bridge_bdf, uint64_t gpa);
-
-/**
- * @brief Register shadow buffer for GPU access.
- * @param shadow_virt Host virtual address of shadow buffer.
- * @param shadow_size Shadow buffer size in bytes.
- * @param gpu_ptr_out Output GPU-accessible pointer.
- * @return 0 on success, negative error code on failure.
- */
-__host__ int registerMmioBridgeShadowBufferForGpu(void* shadow_virt,
-                                                  size_t shadow_size,
-                                                  void** gpu_ptr_out);
-
-/** @brief Start the in-kernel NVMe doorbell relay (bypasses QEMU bridge). */
-__host__ int startKmodNvmeRelay(uint64_t ring_gpa, uint32_t nvme_bdf);
-/** @brief Stop the in-kernel NVMe doorbell relay. */
-__host__ void stopKmodNvmeRelay(void);
-
-/**
  * @brief Map a PCI BAR for GPU access.
  * @param pci_bdf PCI device BDF in ROCM_XIO_BDF encoding.
  * @param bar BAR number (0-5).
@@ -1168,33 +1084,6 @@ __host__ int mapPciBar(uint32_t pci_bdf, uint8_t bar, void** bar_cpu,
  * @return 0 on success, negative error code on failure.
  */
 __host__ int readNvmeCapCqr(uint32_t pci_bdf, bool* cqr_out);
-
-/**
- * @brief Generate and submit a PCI MMIO bridge command.
- *
- * Handles ring buffer management, command structure
- * population, and memory ordering.
- *
- * @note The QEMU PCI MMIO bridge command protocol carries only a
- *       16-bit bus:device:function field (no domain).  Callers with
- *       a full 32-bit ROCM_XIO_BDF value should pass the lower 16 bits
- *       (bits 15:0) which encode bus, device, and function.  Domain 0
- *       is the only domain supported by this bridge.
- *
- * @param shadowBufferVirt Shadow buffer pointer.
- * @param targetBdf Target device bus:device:function (lower 16 bits of
- *                  ROCM_XIO_BDF, i.e. domain must be 0).
- * @param targetBar Target BAR number.
- * @param offset Offset within BAR.
- * @param value Value to write (or read result).
- * @param command Command type (PCI_MMIO_BRIDGE_CMD_*).
- * @param size Transfer size in bytes (1, 2, 4, or 8).
- */
-__host__ __device__ void genPciMmioBridgeCmd(void* shadowBufferVirt,
-                                             uint16_t targetBdf,
-                                             uint8_t targetBar, uint32_t offset,
-                                             uint64_t value, uint8_t command,
-                                             uint8_t size);
 
 } // namespace xio
 

@@ -122,11 +122,6 @@ int main(int argc, char** argv) {
               "(enqueue, doorbell, CQ poll, CQ doorbell)")
     ->group("Common Options");
 
-  app
-    .add_flag("--pci-mmio-bridge", commonConfig.pciMmioBridge,
-              "Use PCI MMIO bridge to route endpoint doorbell rings")
-    ->group("Common Options");
-
   std::string dumpPatternFile;
   uint32_t dumpPatternSeed = 0;
   size_t dumpPatternSize = 0;

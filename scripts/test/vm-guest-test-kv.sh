@@ -81,7 +81,7 @@ cd "${BUILD_DIR}"
 # vars to construct --controller / --namespace for xio-tester directly.
 #
 # GPU doorbells go straight to the controller's BAR0: QEMU's x-peer-mmio
-# announces it to the rocjitsu vfio-user server, so no pci-mmio-bridge.
+# announces it to the rocjitsu vfio-user server.
 # Wrap with a wall-clock timeout: xio-tester can block in KFD/HSA syscalls
 # that ignore SIGTERM; --kill-after=30 sends SIGKILL as a backstop.
 # Max time: 8 tests x 120 s + 30 s kill grace = ~990 s (< 20 min).
@@ -89,7 +89,6 @@ timeout --kill-after=30 1000 \
     sudo env \
     ROCXIO_NVME_KV_CTRL="${KV_CTRL}" \
     ROCXIO_NVME_KV_NSID="${KV_NSID}" \
-    ROCXIO_ROCJITSU=1 \
     HSA_FORCE_FINE_GRAIN_PCIE=1 \
     ctest --label-regex "${CTEST_LABEL}" \
           --output-on-failure \

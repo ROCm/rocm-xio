@@ -13,14 +13,15 @@
 #
 # Modes:
 #   rdma  - GPU + BNXT NIC passthrough (default)
-#   nvme  - GPU + NVMe controller + PCI MMIO bridge
+#   nvme  - GPU + NVMe controller
 #   ernic - GPU passthrough + emulated RDMA NIC via
 #           rocm-ernic (VFIO-user sockets)
 #   full  - GPU + BNXT NIC + NVMe passthrough +
 #           rocm-ernic (all devices combined)
 #
-# All modes always include an emulated NVMe so nvme-ep
-# testing is available regardless of mode.
+# All modes always include an emulated NVMe. A passed-through
+# GPU cannot ring its doorbells, so nvme-ep needs the nvme or
+# full mode.
 #
 # Environment variables:
 #   SSH_PORT        SSH forwarding port (default: 2222)
@@ -232,7 +233,6 @@ case "${MODE}" in
     nvme)
         check_vfio_binding "${NVME_DEV_BDF}"
         export PCI_HOSTDEV="${GPU_BDF},${NVME_DEV_BDF}"
-        export PCI_MMIO_BRIDGE=true
         ;;
     ernic)
         export PCI_HOSTDEV="${GPU_BDF}"
@@ -243,7 +243,6 @@ case "${MODE}" in
         check_vfio_binding "${RDMA_NIC_BDF}"
         check_vfio_binding "${NVME_DEV_BDF}"
         export PCI_HOSTDEV="${GPU_BDF},${RDMA_NIC_BDF},${NVME_DEV_BDF}"
-        export PCI_MMIO_BRIDGE=true
         trap cleanup SIGINT ERR EXIT
         start_ernic_servers
         ;;

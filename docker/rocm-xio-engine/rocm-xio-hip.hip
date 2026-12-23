@@ -384,7 +384,6 @@ extern "C" int rxio_setup(struct rxio_queue_ctx* ctx, const char* controller,
 
   /* Doorbell */
   ctx->doorbell = {};
-  ctx->doorbell.usePciMmioBridge = false;
   ctx->doorbell.nvmeBar0Gpu = ctx->bar0_gpu;
   ctx->doorbell.nvmeTargetBdf = ctx->nvme_bdf;
   ctx->doorbell.doorbellOffset = xio::nvme_ep::doorbellBase +

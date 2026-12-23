@@ -10,7 +10,8 @@
   a qemu-tool guest the GPU is a vfio-user server, which by default can
   only reach guest RAM. This overlay has QEMU announce the other PCI
   devices' BARs to each vfio-user server, so that store arrives at the
-  drive, and removes the pci-mmio-bridge it replaces.
+  drive. The flavor's own way of getting it there, a pci-mmio-bridge
+  device, is turned off: rocm-xio no longer has the code to use one.
 
   It needs, in the same fleet, a <qemu-ref> whose vfio-user-pci has
   x-peer-mmio and a <rocjitsu-ref> that sends a register store to a BAR
@@ -23,8 +24,7 @@
        x-no-posted-writes: QEMU waits for the server's reply to a region
        write instead of posting it.
        nvme.dbcs=off: keep the emulated drive on BAR0 doorbells. With
-       shadow doorbells a store to BAR0 is ignored, and the bridge, which
-       used to turn them off, is gone. -->
+       shadow doorbells a store to BAR0 is ignored. -->
   <vm-qemu-args>-global vfio-user-pci.x-peer-mmio=on -global vfio-user-pci.x-no-posted-writes=on -global nvme.dbcs=off -global nvme.ioeventfd=off</vm-qemu-args>
   <vm-pci-mmio-bridge>false</vm-pci-mmio-bridge>
 </fleet>

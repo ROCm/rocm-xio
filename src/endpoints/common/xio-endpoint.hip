@@ -162,15 +162,6 @@ public:
     return &nvmeConfig_;
   }
 
-  __host__ void applyCommonConfig(
-    void* endpointConfig, const XioEndpointConfig* baseConfig) override {
-    if (endpointConfig && baseConfig) {
-      nvme_ep::nvmeEpConfig* nvmeConfig = static_cast<nvme_ep::nvmeEpConfig*>(
-        endpointConfig);
-      nvmeConfig->doorbellParams.usePciMmioBridge = baseConfig->pciMmioBridge;
-    }
-  }
-
   __host__ std::string validateConfig(void* endpointConfig) override {
     if (endpointConfig) {
       nvme_ep::nvmeEpConfig* nvmeConfig = static_cast<nvme_ep::nvmeEpConfig*>(
@@ -190,15 +181,6 @@ public:
                         nvmeConfig->ioParams.writeIo);
     }
     return 0;
-  }
-
-  // On rocjitsu emulated GPU, hipInit() triggers amdgpu_vm_make_compute
-  // WARN_ON which corrupts the process ELF loader state (manifests as
-  // "unsupported version 0 of Verneed record" from libhsa).  The NVMe
-  // CPU-only relay path never launches a GPU kernel, so defer hipInit()
-  // to avoid the corruption window.
-  __host__ bool deferGpuInit() const override {
-    return true;
   }
 };
 

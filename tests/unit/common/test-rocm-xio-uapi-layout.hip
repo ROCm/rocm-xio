@@ -26,8 +26,6 @@ int main() {
                 "rocm_xio_register_queue_addr_req size drift");
   static_assert(sizeof(struct rocm_xio_register_buffer_req) == 40,
                 "rocm_xio_register_buffer_req size drift");
-  static_assert(sizeof(struct rocm_xio_mmio_bridge_shadow_req) == 24,
-                "rocm_xio_mmio_bridge_shadow_req size drift");
   static_assert(sizeof(struct rocm_xio_alloc_contig_req) == 32,
                 "rocm_xio_alloc_contig_req size drift");
   static_assert(sizeof(struct rocm_xio_free_contig_req) == 4,

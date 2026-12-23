@@ -41,7 +41,7 @@
   leak and undefined behaviour) and `-DXIO_USE_THREAD_SANITIZER=ON`, with every
   report fatal. The options existed and did nothing. CI runs the tests that
   need no hardware under each.
-- CI fails when code coverage falls under a floor: 16% of the host lines of
+- CI fails when code coverage falls under a floor: 17% of the host lines of
   `src/` from the tests that need no hardware, and 85% of the device lines of
   the micro tests' kernels.
 
@@ -119,8 +119,44 @@
   request. The version comes from `ionic_dv_ctx_get_rdma_version()`, added by
   a new `rdma-core/ionic-gda` patch; a new or changed patch now rebuilds
   rdma-core.
+- The library no longer asks whether the GPU is emulated. `ROCXIO_ROCJITSU`
+  and the reads of the `emu_mode` parameter of amdgpu are gone, with what they
+  switched: every host allocation taken through one path, `rdma-ep` without
+  its GPU queue pair, `nvme-ep` without the device's wave and block sizes,
+  the `sdma-ep` tester without the peer-access check, and a raw bus address
+  for a PCI BAR that could not be registered. On the emulated GPU `rdma-ep`
+  now runs as it does on hardware: a kernel posts the work requests and rings
+  the NIC. `XIO_HOST_MEM_PLAIN` is plain heap memory everywhere, so memory a
+  kernel uses has to be asked for with another flag.
+- The `rdma-ep` job of `test-vm` runs the tests in which a GPU kernel rings
+  the NIC last, and their failure is a warning, not a failed job. Under
+  emulation each such ring is a message that can end the GPU's session when
+  it crosses a command from QEMU; `CTEST_ADVISORY` in
+  `scripts/test/vm-guest-test-rdma.sh` names the tests and says more.
+- `nvme-ep`: a Key-Value run with a batch of more than one (the wavefront
+  path) did nothing unless it was also `--infinite`: the key manifest was
+  uploaded only inside the check of the amdgpu lockup timeout, and never
+  reached the copies of the parameters the kernels are launched with. Such a
+  run completed no command, and fails since the count of completions is
+  checked.
 
 ### Removed
+
+- `rdma-ep`: `Backend::cpu_loopback_smoke_test()`, the CPU verbs loopback
+  that stood in for the GPU path on an emulated GPU.
+- The pci-mmio-bridge: a QEMU device and a kernel-module thread that carried
+  a GPU's doorbell to a controller QEMU emulates. Gone are the
+  `--pci-mmio-bridge` option of `xio-tester`,
+  `XioEndpointConfig::pciMmioBridge`,
+  `rdma_ep::BackendConfig::pci_mmio_bridge`, `xio::genPciMmioBridgeCmd` and the
+  other bridge functions of `xio.h`, and the ioctls
+  `ROCM_XIO_GET_MMIO_BRIDGE_SHADOW_BUFFER`, `ROCM_XIO_SETUP_NVME_RELAY` and
+  `ROCM_XIO_TEARDOWN_NVME_RELAY`. A kernel rings a doorbell with a store to the
+  device's BAR. On an emulated GPU that store reaches a controller in the same
+  guest through QEMU's `vfio-user-pci.x-peer-mmio`. A passed-through GPU can no
+  longer ring a controller that QEMU emulates: pass the controller through too.
+  `scripts/test/stage2_kv_rados_gpu.sh`, `stage3_kv_wavefront_gpu.sh` and
+  `tests/manual/kv-doorbell`, which needed the bridge, are removed as well.
 
 ### Limitations
 

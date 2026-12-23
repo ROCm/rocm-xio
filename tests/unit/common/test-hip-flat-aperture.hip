@@ -1,8 +1,8 @@
 // Unit test: verify hipHostMalloc gives flat aperture (GPU VA == CPU VA)
 // and that hipHostGetDevicePointer after hipHostRegister does NOT.
-// If GPU VA != CPU VA on a registered buffer, QEMU's shadow-ring polling
-// GPA (derived from CPU VA via pagemap) will not match what the GPU kernel
-// writes to (the GPU VA), breaking the pci-mmio-bridge path.
+// The library hands a kernel the host pointer of hipHostMalloc memory, and
+// takes the address a device is given for it from that pointer's pages, so
+// the two have to be the one address.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,8 +39,8 @@ int main(void) {
   } else if (gpu != buf) {
     fprintf(stderr,
             "FAIL: flat aperture broken — cpu=%p gpu=%p\n"
-            "  hipHostMalloc+Mapped must give GPU VA == CPU VA for the\n"
-            "  pci-mmio-bridge shadow ring to be visible to QEMU.\n",
+            "  hipHostMalloc+Mapped must give GPU VA == CPU VA: a kernel\n"
+            "  is handed the host pointer of such memory.\n",
             buf, gpu);
     rc = 1;
   } else {

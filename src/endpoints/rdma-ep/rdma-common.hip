@@ -61,7 +61,6 @@ __host__ BackendConfig make_backend_config(const XioEndpointConfig& config,
   backendConfig.loopback = loopback;
   backendConfig.queue_mem = sq_on_device ? QueueMemMode::DEVICE_VRAM
                                          : QueueMemMode::HOST_COHERENT;
-  backendConfig.pci_mmio_bridge = config.pciMmioBridge;
   if (!rdmaConfig.deviceName.empty())
     backendConfig.hca_list = rdmaConfig.deviceName.c_str();
   return backendConfig;

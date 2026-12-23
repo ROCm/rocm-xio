@@ -1026,8 +1026,6 @@ endpointName
 forceinline
 freeGpuAccessibleBuffer
 freeQueue
-genPciMmioBridgeCmd
-pciMmioBridge
 getEndpointName
 getHostHandle
 getIterations

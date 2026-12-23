@@ -156,7 +156,6 @@ timeout --kill-after=30 3000 \
     sudo env \
     ROCXIO_NVME_DEVICE="${ROCXIO_NVME_DEVICE}" \
     STRESS_CPU="${STRESS_CPU}" \
-    ROCXIO_ROCJITSU=1 \
     HSA_FORCE_FINE_GRAIN_PCIE=1 \
     ctest "${ctest_args[@]}"
 

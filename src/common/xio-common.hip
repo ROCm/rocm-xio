@@ -692,22 +692,6 @@ void freeDeviceMemoryPair(void* host_ptr, void* device_ptr) {
   freeDeviceMemory(device_ptr, XIO_DEVICE_MEM_HIP);
 }
 
-// Returns true when running inside a rocjitsu emulated GPU guest.
-// Checks the amdgpu emu_mode sysfs parameter AND the ROCXIO_ROCJITSU env var.
-// Set ROCXIO_ROCJITSU=1 in the guest environment as a reliable fallback when
-// sysfs is unreadable (e.g. different kernel or permission issues).
-static bool is_rocjitsu() {
-  if (getenv("ROCXIO_ROCJITSU") != nullptr)
-    return true;
-  int emu_mode = 0;
-  FILE* f = fopen("/sys/module/amdgpu/parameters/emu_mode", "r");
-  if (f) {
-    (void)fscanf(f, "%d", &emu_mode);
-    fclose(f);
-  }
-  return emu_mode != 0;
-}
-
 // ---------------------------------------------------------------------------
 // Physically contiguous host memory for the queues of an emulated controller
 // ---------------------------------------------------------------------------
@@ -874,35 +858,16 @@ hipError_t allocHostMemory(size_t size, void** ptr, const char* label,
     return hipErrorInvalidValue;
   }
 
-  // Under the rocjitsu emulated GPU every host allocation takes the PLAIN
-  // path below, whatever the caller asked for.
-  const bool emulated = is_rocjitsu();
-  if (!(flags & XIO_HOST_MEM_PLAIN) && emulated) {
-    flags = (flags & ~(XIO_HOST_MEM_MAPPED | XIO_HOST_MEM_COHERENT |
-                       XIO_HOST_MEM_DEFAULT | XIO_HOST_MEM_PINNED)) |
-            XIO_HOST_MEM_PLAIN;
-  }
-
   if (flags & XIO_HOST_MEM_PLAIN) {
-    // Plain page-aligned heap memory. Under rocjitsu it is HIP-mapped
-    // memory instead, because the emulated GPU reaches only what HIP has
-    // mapped, and locked so that getPhysAddr() resolves it.
+    // Plain page-aligned heap memory, which HIP knows nothing of: for what
+    // only the CPU reads and writes. A GPU reaches it only where the driver
+    // faults host memory in for it, so memory a kernel uses is asked for
+    // with another flag, or registered with HIP by the caller.
     *ptr = nullptr;
-    if (emulated) {
-      hipError_t herr = hipHostMalloc(ptr, size, hipHostMallocMapped);
-      if (herr != hipSuccess || !*ptr) {
-        ROCXIO_LOG_WARN("%s: hipHostMalloc failed (%s); using plain memory, "
-                        "which the emulated GPU cannot reach\n",
-                        label, hipGetErrorString(herr));
-        *ptr = nullptr;
-      }
-    }
-    if (!*ptr && (posix_memalign(ptr, 4096, size) != 0 || !*ptr)) {
+    if (posix_memalign(ptr, 4096, size) != 0 || !*ptr) {
       std::cerr << "Error: (" << label << "): allocation failed" << std::endl;
       return hipErrorMemoryAllocation;
     }
-    if (emulated)
-      (void)mlock(*ptr, size);
     memset(*ptr, 0, size);
     return hipSuccess;
   }
@@ -966,28 +931,8 @@ void freeHostMemory(void* ptr, unsigned flags) {
   if (isContigHostQueue(ptr))
     return;
 
-  // Mirror the alloc-side redirect: under rocjitsu every host allocation
-  // took the PLAIN path.
-  if (!(flags & XIO_HOST_MEM_PLAIN)) {
-    if (is_rocjitsu())
-      flags = (flags & ~(XIO_HOST_MEM_MAPPED | XIO_HOST_MEM_COHERENT |
-                         XIO_HOST_MEM_DEFAULT | XIO_HOST_MEM_PINNED)) |
-              XIO_HOST_MEM_PLAIN;
-  }
-
   if (flags & XIO_HOST_MEM_PLAIN) {
-    /* hipHostFree crashes jemalloc when called on a posix_memalign pointer
-     * because jemalloc is used internally by the ROCm runtime and doesn't
-     * own that pointer.  Use hipPointerGetAttributes to distinguish HIP-owned
-     * allocations from plain heap ones before deciding which free to call. */
-    hipPointerAttribute_t attr = {};
-    hipError_t attr_err = hipPointerGetAttributes(&attr, ptr);
-    if (attr_err == hipSuccess && attr.type == hipMemoryTypeHost &&
-        attr.hostPointer == ptr) {
-      (void)hipHostFree(ptr);
-    } else {
-      free(ptr);
-    }
+    free(ptr);
     return;
   }
 
@@ -1154,175 +1099,6 @@ std::string extractEndpointName(int argc, char** argv) {
     }
   }
   return std::string();
-}
-
-int detectPciMmioBridgeBdf(uint32_t* bdf_out) {
-  if (!bdf_out) {
-    return -1;
-  }
-
-  std::cout << "Detecting PCI MMIO bridge BDF" << std::endl;
-
-  const uint16_t PCI_MMIO_BRIDGE_VENDOR_ID = 0x1b36;
-  const uint16_t PCI_MMIO_BRIDGE_DEVICE_ID = 0x0015;
-  const char* PCI_SYSFS_PATH = "/sys/bus/pci/devices";
-
-  DIR* dir = opendir(PCI_SYSFS_PATH);
-  if (!dir) {
-    std::cerr << "Error: Failed to open " << PCI_SYSFS_PATH << ": "
-              << strerror(errno) << std::endl;
-    return -1;
-  }
-
-  std::vector<uint32_t> found_bdfs;
-  struct dirent* entry;
-  int devices_checked = 0;
-  int devices_skipped = 0;
-
-  while ((entry = readdir(dir)) != nullptr) {
-    // Skip . and ..
-    if (entry->d_name[0] == '.') {
-      continue;
-    }
-
-    // PCI device entries are in format "DDDD:BB:DD.F"
-    std::string dev_name = entry->d_name;
-    if (dev_name.length() < 12) {
-      devices_skipped++;
-      std::cout << "Skipping entry (format check): " << dev_name
-                << " (length=" << dev_name.length() << ")" << std::endl;
-      continue;
-    }
-
-    // Parse BDF from device name (format: DDDD:BB:DD.F)
-    unsigned int domain, bus, device, function;
-    int parsed = sscanf(dev_name.c_str(), "%04x:%02x:%02x.%x", &domain, &bus,
-                        &device, &function);
-    if (parsed != 4) {
-      devices_skipped++;
-      std::cout << "Skipping entry (parse failed): " << dev_name << " (parsed "
-                << parsed << " values)" << std::endl;
-      continue;
-    }
-
-    devices_checked++;
-
-    // Construct config file path
-    std::string config_path = std::string(PCI_SYSFS_PATH) + "/" + dev_name +
-                              "/config";
-    int fd = open(config_path.c_str(), O_RDONLY);
-    if (fd < 0) {
-      std::cerr << "Warning: Failed to open config file " << config_path << ": "
-                << strerror(errno) << std::endl;
-      continue; // Skip if can't open config
-    }
-
-    // Read Vendor ID (offset 0x00) and Device ID (offset 0x02)
-    uint16_t vendor_id = 0, device_id = 0;
-    bool read_vendor_ok = false;
-    bool read_device_ok = false;
-
-    if (lseek(fd, 0x00, SEEK_SET) >= 0) {
-      ssize_t bytes_read = read(fd, &vendor_id, sizeof(vendor_id));
-      if (bytes_read == sizeof(vendor_id)) {
-        read_vendor_ok = true;
-      } else {
-        std::cerr << "Warning: Failed to read vendor ID from " << config_path
-                  << ": read " << bytes_read << " bytes (expected "
-                  << sizeof(vendor_id) << ")" << std::endl;
-        vendor_id = 0;
-      }
-    }
-    if (lseek(fd, 0x02, SEEK_SET) >= 0) {
-      ssize_t bytes_read = read(fd, &device_id, sizeof(device_id));
-      if (bytes_read == sizeof(device_id)) {
-        read_device_ok = true;
-      } else {
-        std::cerr << "Warning: Failed to read device ID from " << config_path
-                  << ": read " << bytes_read << " bytes (expected "
-                  << sizeof(device_id) << ")" << std::endl;
-        device_id = 0;
-      }
-    }
-    close(fd);
-
-    // Debug output for devices with Red Hat vendor ID
-    if (read_vendor_ok && vendor_id == PCI_MMIO_BRIDGE_VENDOR_ID) {
-      std::cout << "Found Red Hat device " << dev_name << ": vendor=0x"
-                << std::hex << vendor_id << ", device=0x" << device_id
-                << std::dec;
-      if (read_device_ok && device_id == PCI_MMIO_BRIDGE_DEVICE_ID) {
-        std::cout << " (MATCH - PCI MMIO bridge)" << std::endl;
-      } else if (!read_device_ok) {
-        std::cout << " (device ID read failed)" << std::endl;
-      } else {
-        std::cout << " (expected device=0x" << std::hex
-                  << PCI_MMIO_BRIDGE_DEVICE_ID << std::dec << ")" << std::endl;
-      }
-    }
-
-    // Check if this is the PCI MMIO bridge
-    if (vendor_id == PCI_MMIO_BRIDGE_VENDOR_ID &&
-        device_id == PCI_MMIO_BRIDGE_DEVICE_ID) {
-      // Encode BDF: bits 31:16=domain, 15:8=bus, 7:3=device, 2:0=function
-      uint32_t bdf = (static_cast<uint32_t>(domain) << 16) |
-                     (static_cast<uint32_t>(bus) << 8) |
-                     (static_cast<uint32_t>(device) << 3) |
-                     static_cast<uint32_t>(function);
-      found_bdfs.push_back(bdf);
-    }
-  }
-
-  closedir(dir);
-
-  std::cout << "PCI MMIO bridge detection: checked " << devices_checked
-            << " devices, skipped " << devices_skipped << " entries"
-            << std::endl;
-
-  // Error out if 0 or >1 bridges found
-  if (found_bdfs.empty()) {
-    std::cerr << "Error: PCI MMIO bridge not found (Vendor 0x" << std::hex
-              << PCI_MMIO_BRIDGE_VENDOR_ID << ", Device 0x"
-              << PCI_MMIO_BRIDGE_DEVICE_ID << std::dec << ")" << std::endl;
-    std::cerr << "Note: PCI MMIO bridge is a QEMU device that only exists "
-              << "inside a VM." << std::endl;
-    std::cerr << "Please run this command inside the QEMU VM where the bridge "
-              << "is present." << std::endl;
-    return -1;
-  }
-
-  if (found_bdfs.size() > 1) {
-    std::cerr << "Error: Multiple PCI MMIO bridges found (" << found_bdfs.size()
-              << "):" << std::endl;
-    for (size_t i = 0; i < found_bdfs.size(); ++i) {
-      uint16_t d = (found_bdfs[i] >> 16) & 0xFFFF;
-      uint8_t b = (found_bdfs[i] >> 8) & 0xFF;
-      uint8_t dev = (found_bdfs[i] >> 3) & 0x1F;
-      uint8_t func = found_bdfs[i] & 0x7;
-      std::cerr << "  " << i + 1 << ". " << std::hex << std::setfill('0')
-                << std::setw(4) << static_cast<unsigned>(d) << ":"
-                << std::setw(2) << static_cast<unsigned>(b) << ":"
-                << std::setw(2) << static_cast<unsigned>(dev) << "." << std::dec
-                << static_cast<unsigned>(func) << std::endl;
-    }
-    return -1;
-  }
-
-  // Exactly one bridge found - return its BDF
-  *bdf_out = found_bdfs[0];
-  uint16_t d = (found_bdfs[0] >> 16) & 0xFFFF;
-  uint8_t b = (found_bdfs[0] >> 8) & 0xFF;
-  uint8_t dev = (found_bdfs[0] >> 3) & 0x1F;
-  uint8_t func = found_bdfs[0] & 0x7;
-  std::cout << "Detected PCI MMIO bridge at " << std::hex << std::setfill('0')
-            << std::setw(4) << static_cast<unsigned>(d) << ":" << std::setw(2)
-            << static_cast<unsigned>(b) << ":" << std::setw(2)
-            << static_cast<unsigned>(dev) << "." << std::dec
-            << static_cast<unsigned>(func) << " (BDF: 0x" << std::hex
-            << std::setfill('0') << std::setw(8) << found_bdfs[0] << std::dec
-            << ")" << std::endl;
-
-  return 0;
 }
 
 static std::string xioBasename(const std::string& path) {
@@ -1959,14 +1735,10 @@ __host__ int setupQueueForGpu(size_t size, bool is_device, uint32_t nvme_bdf,
   bool hip_registered = false;
 
   // Step 1: Allocate queue memory.
-  // For rocjitsu (emulated NVMe, is_emulated=true) use plain malloc rather
-  // than hipHostMallocMapped: HMM-backed hipHostMallocMapped memory does not
-  // appear in /proc/self/pagemap (page-not-present), so getPhysAddr() falls
-  // back to returning the virtual address.  The kprobe then injects a virtual
-  // address as PRP1 into SPDK's CREATE_SQ/CQ, which SPDK cannot use as a GPA.
-  // Plain malloc memory IS present in pagemap and getPhysAddr() returns the
-  // correct GPA.  On rocjitsu the GPU kernel runs as host CPU code, so any
-  // CPU-accessible pointer is also GPU-accessible.
+  // An emulated controller (is_emulated) is given the queue as a guest
+  // physical address, which is read from /proc/self/pagemap: the memory has
+  // to be present there and stay where it is, as well as being memory a
+  // kernel can write to.
   {
     // A queue of more than one page is created as physically contiguous
     // (PC=1), so it has to be: take it from a huge page.
@@ -1988,19 +1760,21 @@ __host__ int setupQueueForGpu(size_t size, bool is_device, uint32_t nvme_bdf,
                       size);
       return 0;
     }
+    // One page is contiguous by itself: HIP-mapped host memory, which a
+    // kernel reaches, locked so that its page is in the pagemap.
     if (!is_device && is_emulated) {
-      void* plain = nullptr;
-      hipError_t perr = allocHostMemory(size, &plain, queue_name,
-                                        XIO_HOST_MEM_PLAIN);
-      if (perr == hipSuccess && plain) {
-        memset(plain, 0, size);
-        setup->virt = plain;
-        setup->gpu = plain;
-        setup->phys = getPhysAddr(plain);
+      void* page = nullptr;
+      hipError_t perr = allocHostMemory(size, &page, queue_name,
+                                        XIO_HOST_MEM_MAPPED);
+      if (perr == hipSuccess && page) {
+        (void)mlock(page, size);
+        setup->virt = page;
+        setup->gpu = page;
+        setup->phys = getPhysAddr(page);
         if (setup->phys == 0)
-          setup->phys = reinterpret_cast<uint64_t>(plain);
-        ROCXIO_LOG_INFO("%s (rocjitsu plain): virt=%p phys=0x%llx\n",
-                        queue_name, plain, (unsigned long long)setup->phys);
+          setup->phys = reinterpret_cast<uint64_t>(page);
+        ROCXIO_LOG_INFO("%s (one page): virt=%p phys=0x%llx\n", queue_name,
+                        page, (unsigned long long)setup->phys);
         return 0;
       }
     }
@@ -2018,20 +1792,9 @@ __host__ int setupQueueForGpu(size_t size, bool is_device, uint32_t nvme_bdf,
     memset(setup->virt, 0, size);
   }
 
-  // Step 2: Reallocate with coherent memory if host memory.
-  // Skip when the GPU is rocjitsu (emulated GPU, clock rate = 0 KHz): on
-  // rocjitsu hipHostMallocCoherent uses a physical address domain that differs
-  // from what /proc/self/pagemap reports, so the kprobe injects the wrong GPA
-  // into SPDK's CREATE_SQ/CQ and SPDK reads zeros from the SQ.  Plain
-  // hipHostMallocMapped pagemap-derived GPA IS correct for rocjitsu because
-  // the GPU kernel runs as host CPU code and writes to the same physical pages
-  // the CPU sees.  On real AMD GPU hardware the clock rate is always > 0, so
-  // this path is not taken and coherent reallocation is unchanged.
+  // Step 2: Reallocate with coherent memory if host memory. Not for an
+  // emulated controller, whose queues were made above.
   if (!is_device && !is_emulated) {
-    // Skip coherent reallocation on rocjitsu (is_emulated=true): coherent
-    // memory uses a physical address domain that differs from pagemap, causing
-    // the kprobe to inject the wrong GPA.  On real hardware (is_emulated=false)
-    // use coherent memory for GPU visibility.
     setup->uses_coherent = reallocateQueue(&setup->virt, size, queue_name);
   }
 
@@ -2283,313 +2046,6 @@ int loadKernelModule() {
   return 0;
 }
 
-// Write a 64-bit guest physical address to the pci-mmio-bridge's override-GPA
-// register (config space offset 0x50-0x57).  When non-zero, QEMU polls that
-// GPA instead of its default E820-reserved shadow GPA.  Used on rocjitsu so
-// the shadow ring lives in normal guest RAM (flat GPU aperture: GPU VA == CPU
-// VA).
-int writeBridgeOverrideGpa(uint32_t bridge_bdf, uint64_t gpa) {
-  unsigned domain = (bridge_bdf >> 16) & 0xFFFF;
-  unsigned bus = (bridge_bdf >> 8) & 0xFF;
-  unsigned dev = (bridge_bdf >> 3) & 0x1F;
-  unsigned fn = bridge_bdf & 0x7;
-  char path[256];
-  snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/config",
-           domain, bus, dev, fn);
-
-  int fd = open(path, O_RDWR);
-  if (fd < 0) {
-    ROCXIO_LOG_WARN("Cannot open bridge config %s: %s\n", path,
-                    strerror(errno));
-    return -errno;
-  }
-  uint32_t lo = (uint32_t)(gpa & 0xFFFFFFFFu);
-  uint32_t hi = (uint32_t)(gpa >> 32);
-  uint32_t zero = 0;
-  /* LO is the commit register (QEMU only triggers on writes that touch
-   * offset 0x50).  To safely transition from the previous GPA to the new
-   * one, stage in three steps:
-   *   1. Write HI=0 first (no trigger) so config HI is cleared.
-   *   2. Write LO=0 (trigger) → QEMU commits override = 0 → polls shadow_gpa
-   *      (the E820-reserved ring; no valid commands → no stale-page writes).
-   *   3. Write HI=new_hi (no trigger) → stage the real high word.
-   *   4. Write LO=new_lo (trigger) → QEMU commits the full GPA.
-   * This avoids the intermediate GPA = (old_HI<<32)|0 that hits kernel RAM. */
-  if (pwrite(fd, &zero, 4, 0x54) != 4 || pwrite(fd, &zero, 4, 0x50) != 4 ||
-      pwrite(fd, &hi, 4, 0x54) != 4 || pwrite(fd, &lo, 4, 0x50) != 4) {
-    ROCXIO_LOG_WARN("pwrite to bridge config 0x50 failed: %s\n",
-                    strerror(errno));
-    close(fd);
-    return -EIO;
-  }
-  close(fd);
-  ROCXIO_LOG_INFO("Bridge override GPA written: 0x%llx\n",
-                  (unsigned long long)gpa);
-  return 0;
-}
-
-// On rocjitsu, allocate the shadow ring via hipHostMalloc so that the GPU
-// virtual address (from hipHostGetDevicePointer) equals the CPU virtual
-// address — i.e. the flat-aperture property holds.  This is essential for
-// two reasons:
-//
-//   1. The GPU kernel (a CPU thread in rocjitsu's process) writes ring
-//      commands to the GPU VA.  For those writes to be visible to QEMU's
-//      bridge poll loop the GPU VA must map to the same guest physical page
-//      (GPA) as the CPU VA that we pass to writeBridgeOverrideGpa.
-//
-//   2. With mmap()+hipHostRegister, the GPU VA returned by
-//      hipHostGetDevicePointer differs from the CPU VA and its pagemap entry
-//      is zero (the backing pages are in the GPU's HMM memory range, not in
-//      the QEMU guest RAM memfd).  QEMU cannot poll those pages.
-//
-// hipHostMalloc with hipHostMallocMapped allocates from the GPU-pinned host
-// memory pool where GPU VA == CPU VA and pagemap returns a valid guest
-// physical address inside the QEMU memfd that QEMU can poll via
-// address_space_read.
-int allocMmioBridgeShadowBufferRocjitsu(uint32_t bridge_bdf, size_t size,
-                                        void** virt_addr) {
-  // Teardown any leftover relay from a previous (possibly killed) run.
-  stopKmodNvmeRelay();
-  void* buf = nullptr;
-  // Use posix_memalign for the ring buffer (not hipHostMalloc).
-  // hipHostMalloc in rocjitsu allocates from rocjitsu's private anonymous
-  // memory — NOT from the mem-vfio-user memfd that backs guest RAM.  CPU
-  // writes from xio-tester (guest process) to hipHostMalloc VA go to the
-  // guest memfd pages, but genPciMmioBridgeCmd writes to the VA which maps
-  // to rocjitsu's private pages.  The kmod relay (reading guest RAM) and QEMU
-  // (reading via address_space_read) both read from the guest memfd — they
-  // never see hipHostMalloc writes.
-  //
-  // posix_memalign allocates from the guest heap which is backed by
-  // mem-vfio-user memfd pages.  CPU writes from xio-tester guest process
-  // go to those memfd pages.  The kmod relay reads from the same pages via
-  // memremap(GPA) and sees the writes immediately.
-  if (posix_memalign(&buf, 4096, size) != 0 || !buf) {
-    ROCXIO_LOG_WARN("posix_memalign for shadow ring failed\n");
-    return -ENOMEM;
-  }
-  memset(buf, 0, size);
-
-  // posix_memalign gives guest RAM (memfd-backed). CPU writes to this ptr
-  // go directly to the guest memfd pages → kmod relay sees them immediately.
-  // No GPU VA needed — the CPU-only one-shot path writes the ring.
-  uint64_t gpa = getPhysAddr(buf);
-  if (gpa == 0) {
-    ROCXIO_LOG_ERROR("rocjitsu shadow ring: GPA=0 for cpu=%p — "
-                     "pagemap returned no entry\n",
-                     buf);
-    free(buf);
-    return -EINVAL;
-  }
-  ROCXIO_LOG_INFO("rocjitsu shadow buffer: cpu=%p GPA=0x%llx\n", buf,
-                  (unsigned long long)gpa);
-
-  // Initialize ring metadata BEFORE starting any relay.
-  auto* meta = static_cast<volatile struct pci_mmio_bridge_ring_meta*>(buf);
-  uint32_t depth = static_cast<uint32_t>(
-    (size - sizeof(struct pci_mmio_bridge_ring_meta)) /
-    sizeof(struct pci_mmio_bridge_command));
-  meta->producer_idx = 0;
-  meta->consumer_idx = 0;
-  meta->queue_depth = depth;
-  meta->reserved = 0;
-  ROCXIO_LOG_INFO("rocjitsu shadow ring initialized: depth=%u\n", depth);
-
-  // Write override GPA to pci-mmio-bridge (backup if kmod relay unavailable).
-  int r = writeBridgeOverrideGpa(bridge_bdf, gpa);
-  if (r < 0) {
-    ROCXIO_LOG_WARN(
-      "writeBridgeOverrideGpa failed: %s — kmod relay still active\n",
-      strerror(-r));
-    // Non-fatal: kmod relay doesn't need the override GPA.
-  }
-
-  *virt_addr = buf;
-  return 0;
-}
-
-/**
- * Start the in-kernel NVMe doorbell relay thread.
- *
- * The relay polls the hipHostMalloc ring buffer (ring_gpa) from guest kernel
- * space and writes NVMe doorbell values directly to the target device BAR0 via
- * ioremap + writel.  This bypasses both QEMU's pci-mmio-bridge poll and the
- * rocjitsu deferred store problem: the guest kernel reads from the same guest
- * RAM pages the GPU writes to, and kernel ioremap writes to NVMe BAR0 are
- * deterministic (~1µs vs 3-30s for QEMU's address_space_read path).
- *
- * @ring_gpa:  GPA of the 4096-byte ring buffer (from
- * allocMmioBridgeShadowBufferRocjitsu).
- * @nvme_bdf:  NVMe PCI device BDF (ROCM_XIO_BDF encoding).
- * @returns 0 on success, negative errno on failure.
- */
-__host__ int startKmodNvmeRelay(uint64_t ring_gpa, uint32_t nvme_bdf) {
-  int kfd = open(ROCM_XIO_DEVICE_PATH, O_RDWR);
-  if (kfd < 0) {
-    ROCXIO_LOG_WARN("Cannot open %s for relay setup: %s\n",
-                    ROCM_XIO_DEVICE_PATH, strerror(errno));
-    return -errno;
-  }
-  struct rocm_xio_nvme_relay_req req = {};
-  req.ring_gpa = ring_gpa;
-  req.nvme_bdf = nvme_bdf;
-  int ret = ioctl(kfd, ROCM_XIO_SETUP_NVME_RELAY, &req);
-  if (ret < 0) {
-    ROCXIO_LOG_WARN("ROCM_XIO_SETUP_NVME_RELAY ioctl failed: %s\n",
-                    strerror(errno));
-    close(kfd);
-    return -errno;
-  }
-  close(kfd);
-  ROCXIO_LOG_INFO("kmod NVMe relay started: ring_gpa=0x%llx nvme_bdf=0x%04x\n",
-                  (unsigned long long)ring_gpa, nvme_bdf);
-  return 0;
-}
-
-__host__ void stopKmodNvmeRelay(void) {
-  int kfd = open(ROCM_XIO_DEVICE_PATH, O_RDWR);
-  if (kfd < 0)
-    return;
-  ioctl(kfd, ROCM_XIO_TEARDOWN_NVME_RELAY, 0);
-  close(kfd);
-  ROCXIO_LOG_INFO("kmod NVMe relay stopped\n");
-}
-
-int mapMmioBridgeShadowBuffer(uint32_t bridge_bdf, void** virt_addr) {
-  int kmod_fd = -1;
-  int ret = 0;
-  struct rocm_xio_mmio_bridge_shadow_req req;
-  void* mapped = MAP_FAILED;
-
-  if (!virt_addr) {
-    return -EINVAL;
-  }
-
-  // Open kernel module device
-  kmod_fd = open(ROCM_XIO_DEVICE_PATH, O_RDWR);
-  if (kmod_fd < 0) {
-    ROCXIO_LOG_INFO("Failed to open %s: %s\n", ROCM_XIO_DEVICE_PATH,
-                    strerror(errno));
-    ROCXIO_LOG_INFO("Please ensure the rocm-xio kernel module is loaded\n");
-    return -errno;
-  }
-
-  // Get shadow buffer info from kernel module
-  memset(&req, 0, sizeof(req));
-  req.bridge_bdf = bridge_bdf;
-  ret = ioctl(kmod_fd, ROCM_XIO_GET_MMIO_BRIDGE_SHADOW_BUFFER, &req);
-  if (ret < 0) {
-    ROCXIO_LOG_INFO("Failed to get PCI MMIO bridge shadow buffer info: %s\n",
-                    strerror(errno));
-    close(kmod_fd);
-    return -errno;
-  }
-
-  if (req.shadow_gpa == 0) {
-    ROCXIO_LOG_INFO("PCI MMIO bridge shadow GPA is 0 (not configured)\n");
-    close(kmod_fd);
-    return -EINVAL;
-  }
-
-  // Map shadow buffer via kernel module mmap
-  mapped = mmap(nullptr, req.shadow_size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                kmod_fd, 0);
-  if (mapped == MAP_FAILED) {
-    ROCXIO_LOG_INFO("Failed to mmap PCI MMIO bridge shadow buffer: %s\n",
-                    strerror(errno));
-    close(kmod_fd);
-    return -errno;
-  }
-
-  // Keep kmod_fd open so the mapping stays valid; the kernel reclaims
-  // it at process exit.
-
-  *virt_addr = mapped;
-  ROCXIO_LOG_INFO("PCI MMIO bridge shadow buffer mapped: GPA=0x%llx, "
-                  "size=%llu, vaddr=%p\n",
-                  (unsigned long long)req.shadow_gpa,
-                  (unsigned long long)req.shadow_size, mapped);
-
-  // Set queue_depth in the ring metadata so genPciMmioBridgeCmd can compute
-  // the slot index (producer_idx % queue_depth). Only write queue_depth when
-  // it is zero (fresh after pci_mmio_bridge_reset or VM boot): writing
-  // producer_idx=0 between xio-tester runs desynchronises the ring because
-  // QEMU keeps its own internal consumer counter and does not reset it between
-  // user-space processes. After a reset QEMU's consumer=0 and the zeroed guest
-  // RAM already has producer_idx=0, so both sides start at 0 naturally.
-  {
-    volatile struct pci_mmio_bridge_ring_meta* meta =
-      static_cast<volatile struct pci_mmio_bridge_ring_meta*>(mapped);
-    uint32_t ring_meta_size = static_cast<uint32_t>(
-      sizeof(struct pci_mmio_bridge_ring_meta));
-    uint32_t cmd_size = static_cast<uint32_t>(
-      sizeof(struct pci_mmio_bridge_command));
-    uint32_t depth = (req.shadow_size > ring_meta_size)
-                       ? (static_cast<uint32_t>(req.shadow_size) -
-                          ring_meta_size) /
-                           cmd_size
-                       : 0u;
-    if (meta->queue_depth == 0) {
-      meta->producer_idx = 0;
-      meta->consumer_idx = 0;
-      meta->queue_depth = depth;
-      meta->reserved = 0;
-      ROCXIO_LOG_INFO("PCI MMIO bridge ring initialized: depth=%u\n", depth);
-    } else {
-      ROCXIO_LOG_INFO("PCI MMIO bridge ring already live: "
-                      "prod=%u depth=%u (keeping producer_idx)\n",
-                      meta->producer_idx, meta->queue_depth);
-    }
-  }
-
-  return 0;
-}
-
-__host__ int registerMmioBridgeShadowBufferForGpu(void* shadow_virt,
-                                                  size_t shadow_size,
-                                                  void** gpu_ptr_out) {
-  if (!shadow_virt || !gpu_ptr_out) {
-    return -EINVAL;
-  }
-
-  // The shadow buffer is mmap'd from the kmod (which maps QEMU's shadow_mr
-  // memfd via remap_pfn_range).  hipHostRegister on pfnmap pages hangs in
-  // rocjitsu because pin_user_pages fails for pfnmap memory.
-  //
-  // Rocjitsu's flat aperture: any CPU VA in a DMA_MAP'd region is also a
-  // valid GPU VA — the GPU kernel can write to shadow_virt directly.
-  // QEMU received the same memfd via DMA_MAP and reads via shadow_hva; both
-  // point to the same physical pages so writes are immediately visible.
-  //
-  // Skip hipHostRegister entirely and use shadow_virt as the GPU VA.
-  void* shadow_gpu_ptr = shadow_virt;
-
-  ROCXIO_LOG_INFO("Shadow buffer GPU pointer obtained: %p "
-                  "(host: %p)\n",
-                  shadow_gpu_ptr, shadow_virt);
-
-  // On rocjitsu, GPU kernels execute as CPU threads in the HOST QEMU process.
-  // hipHostGetDevicePointer maps the guest buffer into the rocjitsu host
-  // process and returns the resulting HOST virtual address (shadow_gpu_ptr).
-  // The pci-mmio-bridge shadow buffer is backed by a RAM_SHARED memfd that
-  // QEMU registers with KVM and sends to rocjitsu via SET_MEM_TABLE.
-  // shadow_gpu_ptr is therefore the host VA of that memfd page -- the same
-  // page QEMU's polling thread reads.  Writing to shadow_gpu_ptr from the
-  // kernel thread lands in the correct place.
-  //
-  // shadow_virt is a GUEST virtual address, not mapped in the rocjitsu host
-  // process.  Using it would cause writes to hit unmapped memory.  Always
-  // use shadow_gpu_ptr; keep the registration so GPU PTEs remain valid.
-  if (shadow_gpu_ptr != shadow_virt) {
-    ROCXIO_LOG_INFO("rocjitsu: GPU ptr (%p) != guest CPU VA (%p): "
-                    "using GPU ptr (host VA in rocjitsu process).\n",
-                    shadow_gpu_ptr, shadow_virt);
-  }
-  *gpu_ptr_out = shadow_gpu_ptr;
-  return 0;
-}
-
 __host__ int mapPciBar(uint32_t pci_bdf, uint8_t bar, void** bar_cpu,
                        void** bar_gpu, size_t bar_size) {
   if (!bar_cpu || !bar_gpu) {
@@ -2637,13 +2093,7 @@ __host__ int mapPciBar(uint32_t pci_bdf, uint8_t bar, void** bar_cpu,
   ROCXIO_LOG_INFO("PCI BAR%u mapped at %p (size=%zu)\n", bar, mapped, bar_size);
   close(bar_fd); /* mmap holds the reference; fd no longer needed */
 
-  // Register BAR MMIO with HIP as IoMemory.  On QEMU with vram-dev wiring
-  // (local-vram-fix, --nvme-vram-vfio-index) this maps the BAR into the GPU
-  // VMID so GPU stores trigger vfu_mmio_write → QEMU address_space_write.
-  //
-  // NOTE: When this path (path 1) succeeds, --pci-mmio-bridge is redundant
-  // and will be rejected.  The bridge exists only for older rocjitsu images
-  // without vram-dev support and will be removed once those are retired.
+  // Register the BAR with HIP as I/O memory, which maps it for the GPU.
   *bar_cpu = mapped;
   void* gpu_ptr = nullptr;
   hipError_t hip_err = hipHostRegister(mapped, bar_size,
@@ -2670,100 +2120,55 @@ __host__ int mapPciBar(uint32_t pci_bdf, uint8_t bar, void** bar_cpu,
   // Fallback: use hsa_amd_memory_lock for MMIO pages that
   // hipHostRegisterIoMemory cannot handle (typical on real hardware where the
   // kernel refuses to pin I/O PFNs via get_user_pages — see issue #167).
-  //
-  // On rocjitsu with local-vram-fix QEMU (vram-dev wiring), path 1 above
-  // succeeds.  This fallback is reached only when that path fails, e.g. on
-  // older rocjitsu images without vram-dev or on real hardware.  The
-  // emu_mode branch reads the raw BAR GPA as a last resort.
   if (!gpu_ptr) {
-    int emu_mode = 0;
-    FILE* emu_f = fopen("/sys/module/amdgpu/parameters/emu_mode", "r");
-    if (emu_f) {
-      (void)fscanf(emu_f, "%d", &emu_mode);
-      fclose(emu_f);
+    hsa_status_t status = hsa_init();
+    if (status != HSA_STATUS_SUCCESS && status != (hsa_status_t)0x1001) {
+      ROCXIO_LOG_ERROR("hsa_init failed for BAR%u: %d\n", bar, status);
+      munmap(mapped, bar_size);
+      return -EIO;
     }
 
-    if (emu_mode) {
-      /* On rocjitsu, GPU stores to the BAR GPA trigger vfu_mmio_write.
-       * Read the GPA from the sysfs resource file. */
-      uint64_t bar_gpa = 0;
-      {
-        char res_path[256];
-        uint16_t dom = (pci_bdf >> 16) & 0xFFFF;
-        uint8_t bus = (pci_bdf >> 8) & 0xFF;
-        uint8_t dev = (pci_bdf >> 3) & 0x1F;
-        uint8_t fun = pci_bdf & 0x7;
-        snprintf(res_path, sizeof(res_path),
-                 "/sys/bus/pci/devices/%04x:%02x:%02x.%x/resource", dom, bus,
-                 dev, fun);
-        FILE* rf = fopen(res_path, "r");
-        if (rf) {
-          unsigned long s = 0, e = 0, f = 0;
-          for (uint8_t i = 0; i <= bar; i++) {
-            if (fscanf(rf, "0x%lx 0x%lx 0x%lx\n", &s, &e, &f) != 3) {
-              s = 0;
-              break;
-            }
-            if (i == bar) {
-              bar_gpa = s;
-              break;
-            }
-          }
-          fclose(rf);
+    hsa_agent_t gpu_agent = {0};
+    hsa_iterate_agents(
+      [](hsa_agent_t agent, void* data) -> hsa_status_t {
+        hsa_device_type_t dev_type;
+        if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type) ==
+              HSA_STATUS_SUCCESS &&
+            dev_type == HSA_DEVICE_TYPE_GPU) {
+          *(hsa_agent_t*)data = agent;
+          return HSA_STATUS_INFO_BREAK;
         }
-      }
-      gpu_ptr = bar_gpa ? reinterpret_cast<void*>(bar_gpa) : mapped;
-      fprintf(stderr, "mapPciBar emu: BAR%u GPA=0x%lx\n", bar, bar_gpa);
-    } else {
-      hsa_status_t status = hsa_init();
-      if (status != HSA_STATUS_SUCCESS && status != (hsa_status_t)0x1001) {
-        ROCXIO_LOG_ERROR("hsa_init failed for BAR%u: %d\n", bar, status);
-        munmap(mapped, bar_size);
-        return -EIO;
-      }
+        return HSA_STATUS_SUCCESS;
+      },
+      &gpu_agent);
 
-      hsa_agent_t gpu_agent = {0};
-      hsa_iterate_agents(
-        [](hsa_agent_t agent, void* data) -> hsa_status_t {
-          hsa_device_type_t dev_type;
-          if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type) ==
-                HSA_STATUS_SUCCESS &&
-              dev_type == HSA_DEVICE_TYPE_GPU) {
-            *(hsa_agent_t*)data = agent;
-            return HSA_STATUS_INFO_BREAK;
-          }
-          return HSA_STATUS_SUCCESS;
-        },
-        &gpu_agent);
-
-      if (gpu_agent.handle == 0) {
-        ROCXIO_LOG_ERROR("No GPU agent found for BAR%u\n", bar);
-        munmap(mapped, bar_size);
-        return -ENODEV;
-      }
-
-      status = hsa_amd_memory_lock(mapped, bar_size, &gpu_agent, 1, &gpu_ptr);
-      if (status != HSA_STATUS_SUCCESS) {
-        /*
-         * Both hipHostRegister(IoMemory) and hsa_amd_memory_lock failed for
-         * this PCI BAR mmap.  PCI BAR pages are non-paged I/O PFNs
-         * (VMA_REMAP_FLAGS) that the HIP/HSA stack cannot pin via
-         * get_user_pages().  See GitHub issue #167 for details.
-         */
-        ROCXIO_LOG_ERROR("hsa_amd_memory_lock failed for BAR%u: HSA status "
-                         "0x%x.\n"
-                         "  PCI BAR sysfs mmaps use non-paged I/O PFNs that "
-                         "neither hipHostRegister(IoMemory) nor "
-                         "hsa_amd_memory_lock can pin on this GPU.\n"
-                         "  See https://github.com/ROCm/rocm-xio/issues/167 "
-                         "for workarounds.\n",
-                         bar, (unsigned)status);
-        munmap(mapped, bar_size);
-        return -EIO;
-      }
-
-      ROCXIO_LOG_INFO("PCI BAR%u registered via hsa_amd_memory_lock\n", bar);
+    if (gpu_agent.handle == 0) {
+      ROCXIO_LOG_ERROR("No GPU agent found for BAR%u\n", bar);
+      munmap(mapped, bar_size);
+      return -ENODEV;
     }
+
+    status = hsa_amd_memory_lock(mapped, bar_size, &gpu_agent, 1, &gpu_ptr);
+    if (status != HSA_STATUS_SUCCESS) {
+      /*
+       * Both hipHostRegister(IoMemory) and hsa_amd_memory_lock failed for
+       * this PCI BAR mmap.  PCI BAR pages are non-paged I/O PFNs
+       * (VMA_REMAP_FLAGS) that the HIP/HSA stack cannot pin via
+       * get_user_pages().  See GitHub issue #167 for details.
+       */
+      ROCXIO_LOG_ERROR("hsa_amd_memory_lock failed for BAR%u: HSA status "
+                       "0x%x.\n"
+                       "  PCI BAR sysfs mmaps use non-paged I/O PFNs that "
+                       "neither hipHostRegister(IoMemory) nor "
+                       "hsa_amd_memory_lock can pin on this GPU.\n"
+                       "  See https://github.com/ROCm/rocm-xio/issues/167 "
+                       "for workarounds.\n",
+                       bar, (unsigned)status);
+      munmap(mapped, bar_size);
+      return -EIO;
+    }
+
+    ROCXIO_LOG_INFO("PCI BAR%u registered via hsa_amd_memory_lock\n", bar);
   }
 
   ROCXIO_LOG_INFO("PCI BAR%u GPU pointer obtained: %p "
@@ -3215,55 +2620,6 @@ __host__ int exportRegVramBuf(void* vram_ptr, size_t size, uint32_t nvme_bdf,
   return 0;
 }
 
-__host__ __device__ void genPciMmioBridgeCmd(void* shadowBufferVirt,
-                                             uint16_t targetBdf,
-                                             uint8_t targetBar, uint32_t offset,
-                                             uint64_t value, uint8_t command,
-                                             uint8_t size) {
-  volatile struct pci_mmio_bridge_ring_meta* meta =
-    static_cast<volatile struct pci_mmio_bridge_ring_meta*>(shadowBufferVirt);
-  uint32_t slot = meta->producer_idx % meta->queue_depth;
-  volatile uint64_t* dst = reinterpret_cast<volatile uint64_t*>(
-    static_cast<volatile uint8_t*>(shadowBufferVirt) +
-    sizeof(struct pci_mmio_bridge_ring_meta) +
-    (slot * sizeof(struct pci_mmio_bridge_command)));
-  // Write the 24-byte pci_mmio_bridge_command as three 64-bit words.
-  // On rocjitsu (GPU kernel as CPU thread) byte stores go through the WC
-  // buffer and never flush to the memfd that QEMU polls.  64-bit aligned
-  // stores (flat_store_b64) go through rocjitsu's GPU L1 cache but are
-  // flushed to the memfd by s_wait_storecnt together with the producer_idx
-  // store.  QEMU then sees valid data when it observes producer_idx.
-  //
-  // Word 0: target_bdf[15:0] | target_bar[23:16] | reserved[31:24] |
-  // offset[63:32]
-  uint64_t w0 = ((uint64_t)(uint16_t)targetBdf) | ((uint64_t)targetBar << 16u) |
-                ((uint64_t)0u << 24u) | ((uint64_t)offset << 32u);
-  // Word 1: value[63:0]
-  uint64_t w1 = value;
-  // Word 2: command[7:0] | size[15:8] | status[23:16] | reserved[31:24] |
-  // slot[63:32]
-  uint64_t w2 = ((uint64_t)command) | ((uint64_t)size << 8u) |
-                ((uint64_t)PCI_MMIO_BRIDGE_STATUS_PENDING << 16u) |
-                ((uint64_t)0u << 24u) | ((uint64_t)slot << 32u);
-  dst[0] = w0;
-  dst[1] = w1;
-  dst[2] = w2;
-#ifdef __HIP_DEVICE_COMPILE__
-  __threadfence_system();
-#else
-  // On rocjitsu the kernel runs as a CPU thread. hipHostMalloc may back the
-  // ring with write-combining (WC) pages; MFENCE does not drain WC buffers.
-  // SFENCE drains the WC write buffer, then CLFLUSH pushes each dirty cache
-  // line to the guest RAM memfd page that QEMU polls via address_space_read.
-  __builtin_ia32_sfence();
-  __builtin_ia32_clflush((const void*)(dst + 0));
-  __builtin_ia32_clflush((const void*)(dst + 1));
-  __builtin_ia32_clflush((const void*)(dst + 2));
-  __builtin_ia32_sfence();
-#endif
-  meta->producer_idx = meta->producer_idx + 1;
-}
-
 // Allocate GPU-accessible buffer for DMA operations
 __host__ hipError_t allocateGpuAccessibleBuffer(
   size_t size, unsigned memoryMode, uint32_t targetBdf, const char* devicePath,
@@ -3411,34 +2767,18 @@ __host__ hipError_t allocateGpuAccessibleBuffer(
     // bulk Store content lands as a partial prefix. Fine-grained coherence
     // makes GPU writes globally visible.
     //
-    // Exception for rocjitsu (wall clock = 0 KHz): both hipHostMallocMapped
-    // and hipHostMallocCoherent use HMM-backed memory whose pages do not
-    // appear in /proc/self/pagemap, so getPhysAddr() cannot return the correct
-    // GPA.  On rocjitsu the GPU kernel runs as host CPU code, so plain malloc
-    // IS accessible and its pagemap GPA IS where the CPU writes land.
-    bool rocjitsu_plain = is_emulated_top;
-
-    if (rocjitsu_plain) {
+    // Exception for an emulated controller, which is given guest physical
+    // addresses read from /proc/self/pagemap: the buffer has to be present
+    // there and stay where it is. HIP-mapped host memory, which a kernel
+    // reaches, locked.
+    if (is_emulated_top) {
       hipError_t perr = allocHostMemory(size, &bufferInfo->hostPtr,
-                                        "GPU accessible buffer (rocjitsu)",
-                                        XIO_HOST_MEM_PLAIN);
+                                        "GPU accessible buffer (emulated "
+                                        "controller)",
+                                        XIO_HOST_MEM_MAPPED);
       if (perr != hipSuccess || !bufferInfo->hostPtr)
         return perr ? perr : hipErrorMemoryAllocation;
-      // Touch all pages to fault them in before pagemap lookup.
-      memset(bufferInfo->hostPtr, 0, size);
-      /* Ensure the buffer is GPU-accessible via hipHostGetDevicePointer.
-       * hipHostMalloc(hipHostMallocMapped) is already HIP-registered; if
-       * hipHostRegister returns hipErrorAlreadyMapped, that is expected and
-       * harmless — hipHostGetDevicePointer still works. */
-      hipError_t reg_err = hipHostRegister(bufferInfo->hostPtr, size,
-                                           hipHostRegisterMapped);
-      if (reg_err != hipSuccess && reg_err != hipErrorAlreadyMapped) {
-        ROCXIO_LOG_WARN("hipHostRegister for GPU buffer failed: %s\n",
-                        hipGetErrorString(reg_err));
-      }
-      /* Clear the stale hipErrorAlreadyMapped so it doesn't pollute the HIP
-       * error state before kernel launch. */
-      (void)hipGetLastError();
+      (void)mlock(bufferInfo->hostPtr, size);
       void* gpu_va = nullptr;
       if (hipHostGetDevicePointer(&gpu_va, bufferInfo->hostPtr, 0) ==
             hipSuccess &&
@@ -3449,10 +2789,10 @@ __host__ hipError_t allocateGpuAccessibleBuffer(
       bufferInfo->dmaAddr = getPhysAddr(bufferInfo->hostPtr);
       if (!bufferInfo->dmaAddr)
         bufferInfo->dmaAddr = reinterpret_cast<uint64_t>(bufferInfo->hostPtr);
-      ROCXIO_LOG_INFO(
-        "  Data buffer (rocjitsu plain): virt=%p gpu=%p phys=0x%016llx\n",
-        bufferInfo->hostPtr, bufferInfo->gpuPtr,
-        (unsigned long long)bufferInfo->dmaAddr);
+      ROCXIO_LOG_INFO("  Data buffer (emulated controller): virt=%p gpu=%p "
+                      "phys=0x%016llx\n",
+                      bufferInfo->hostPtr, bufferInfo->gpuPtr,
+                      (unsigned long long)bufferInfo->dmaAddr);
     } else {
       hipError_t buf_err = allocHostMemory(size, &bufferInfo->hostPtr,
                                            "GPU accessible buffer host",
@@ -3522,8 +2862,8 @@ __host__ hipError_t allocateGpuAccessibleBuffer(
     ROCXIO_LOG_INFO("  GPU can write directly to this buffer\n");
     ROCXIO_LOG_INFO("  NVMe can DMA from this buffer\n");
 
-    // GPU pointer: already set for rocjitsu plain path.
-    if (!rocjitsu_plain) {
+    // GPU pointer: already set for an emulated controller.
+    if (!is_emulated_top) {
       hipPointerAttribute_t attr;
       hipError_t attr_err = hipPointerGetAttributes(&attr, bufferInfo->hostPtr);
       if (attr_err != hipSuccess) {
@@ -3612,13 +2952,9 @@ __host__ bool validateGpuPointer(void* ptr, const char* name,
       ROCXIO_LOG_ERROR("%s may not be GPU-accessible\n", name);
       return false;
     } else {
-      // On rocjitsu the shadow buffer is deliberately unregistered after
-      // hipHostGetDevicePointer returns a GPU VA != CPU VA.  The kernel runs
-      // as CPU code and can access any valid CPU VA directly without needing
-      // a HIP registration entry.  Treat an unregistered pointer as valid
-      // when disableOnFailure=false (non-critical validation path).
-      ROCXIO_LOG_WARN("Failed to get %s pointer attributes: %s (code: %d) "
-                      "— treating as CPU-accessible (rocjitsu path)\n",
+      // Not a pointer HIP knows: reported, and left to the caller, who
+      // asked not to fail on it.
+      ROCXIO_LOG_WARN("Failed to get %s pointer attributes: %s (code: %d)\n",
                       name, hipGetErrorString(attr_err), attr_err);
       return true;
     }

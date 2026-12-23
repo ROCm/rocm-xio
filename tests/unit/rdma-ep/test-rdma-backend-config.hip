@@ -41,7 +41,6 @@ int test_defaults_map_to_host_coherent_loopback() {
   ASSERT_TRUE(!out.pcie_relaxed_ordering);
   ASSERT_EQ(out.traffic_class, 0);
   ASSERT_TRUE(out.loopback);
-  ASSERT_TRUE(!out.pci_mmio_bridge);
   ASSERT_TRUE(out.queue_mem == QueueMemMode::HOST_COHERENT);
   ASSERT_TRUE(out.hca_list == nullptr);
   return 0;
@@ -111,20 +110,6 @@ int test_queue_mem_mode_follows_memory_mode_bit() {
   return 0;
 }
 
-int test_pci_mmio_bridge_passthrough() {
-  XioEndpointConfig cfg;
-  RdmaEpConfig rcfg;
-
-  cfg.pciMmioBridge = false;
-  BackendConfig off = make_backend_config(cfg, rcfg, true);
-  ASSERT_TRUE(!off.pci_mmio_bridge);
-
-  cfg.pciMmioBridge = true;
-  BackendConfig on = make_backend_config(cfg, rcfg, true);
-  ASSERT_TRUE(on.pci_mmio_bridge);
-  return 0;
-}
-
 int test_hca_list_empty_remains_null() {
   XioEndpointConfig cfg;
   RdmaEpConfig rcfg;
@@ -151,7 +136,6 @@ int main() {
   failures += test_provider_passthrough();
   failures += test_queue_sizing_passthrough();
   failures += test_queue_mem_mode_follows_memory_mode_bit();
-  failures += test_pci_mmio_bridge_passthrough();
   failures += test_hca_list_empty_remains_null();
   failures += test_hca_list_nonempty_sets_pointer();
 
