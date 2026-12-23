@@ -69,10 +69,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Host lines of src/ that the tests that need no hardware run: 17.2% on
-  # 2026-12-18, 1716 of 9999. About 720 more lines that no test runs would
-  # bring it under 16%.
-  MIN_UNIT_LINE_COVERAGE: 16
+  # Host lines of src/ that the tests that need no hardware run: 18.6% on
+  # 2026-12-22, 1834 of 9881. About 900 more lines that no test runs would
+  # bring it under 17%.
+  MIN_UNIT_LINE_COVERAGE: 17
 
 jobs:
   unit:

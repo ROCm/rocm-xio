@@ -284,9 +284,10 @@ Job                 What runs
                     commands and rings the doorbells; host and VRAM
                     buffers, batches, PRP lists, data verification
 ``nvme-ep-lba-4k``  The same on a drive with 4096-byte blocks
-``nvme-ep-kv``      NVMe Key-Value on the SPDK controller
-``rdma-ep``         ``rdma-ep`` loopback on the emulated NIC, through
-                    CPU verbs
+``nvme-ep-kv``      NVMe Key-Value on the SPDK controller, a command at
+                    a time and a batch of keys to a doorbell ring
+``rdma-ep``         ``rdma-ep`` loopback on the emulated NIC: a GPU
+                    kernel posts the work requests and rings the NIC
 ``sdma-ep``         ``sdma-ep`` unit tests; no GPU
 ==================  ==================================================
 

@@ -619,11 +619,10 @@ with a table by directory:
      --gpu build-micro/results/coverage/gpu.lcov
 
 Each VM lane keeps what it measured as the artifact ``coverage-vm-<lane>``:
-``host.lcov`` for ``--host`` and ``gpu.lcov`` for ``--gpu``. On 2026-12-18,
+``host.lcov`` for ``--host`` and ``gpu.lcov`` for ``--gpu``. On 2026-12-22,
 with five of the six lanes run in one guest on a workstation, the three sets
-of tests together ran 50% of 10782 host lines and 36% of 1105 device lines.
-The tests that need no hardware and the micro tests alone run 22% of the host
-lines.
+of tests together ran 55% of 10587 host lines and 49% of 1111 device lines.
+The badges carry the figures of ``main``.
 
 Two figures have a floor, under which a pull request fails. A floor is set a
 little under what is measured so that the figure cannot slide; raise it as
@@ -632,11 +631,11 @@ tests are added:
 ==================================  =====  =========  ===================
 Figure                              Floor  Measured   Checked by
 ==================================  =====  =========  ===================
-Host lines, tests without hardware  16%    17.2%      ``coverage.yml``
+Host lines, tests without hardware  17%    18.6%      ``coverage.yml``
 Device lines of the micro tests     85%    92.3%      ``test-micro.yml``
 ==================================  =====  =========  ===================
 
-The measured figures are of 2026-12-18. About 720 more host lines that no test
+The measured figures are of 2026-12-22. About 900 more host lines that no test
 runs, or seven more device lines among those the micro tests' kernels have,
 would bring a figure under its floor: the answer is a test for them, with the
 hardware faked where it has to be, as ``test-rdma-psn`` and

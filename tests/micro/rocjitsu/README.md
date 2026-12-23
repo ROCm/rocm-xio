@@ -133,8 +133,11 @@ python3 tests/micro/rocjitsu/gpu-line-cov.py \
 
 The tool matches a record against the translated code and takes each address
 back to the compiled code by aligning the two versions of a function on their
-32-bit words. The micro tests' own guest has no translator, so their records
-need none of this. `.github/workflows/test-vm.yml` does it for every lane.
+32-bit words. Code the translation puts outside every function, as it does for
+some loops, has no counterpart: it is counted in `unmapped_pcs` of the JSON
+summary, and a line that ran only there reads as not run. The micro tests' own
+guest has no translator, so their records need none of this.
+`.github/workflows/test-vm.yml` does it for every lane.
 
 The binaries have to be compiled with a device line table (`-Xarch_device -g`),
 which leaves the device code itself unchanged. The tool needs `llvm-dwarfdump`,
