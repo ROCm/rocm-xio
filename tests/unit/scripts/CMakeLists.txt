@@ -72,6 +72,9 @@ xio_add_bash_syntax_test(
   test-script-run-nvme-smoke-test
   ${CMAKE_SOURCE_DIR}/tests/system/nvme-ep/run-nvme-smoke-test.sh)
 xio_add_bash_syntax_test(
+  test-script-nvme-ep-bad-config
+  ${CMAKE_SOURCE_DIR}/tests/system/nvme-ep/test-nvme-ep-bad-config.sh)
+xio_add_bash_syntax_test(
   test-script-run-nvme-script-test
   ${CMAKE_SOURCE_DIR}/tests/system/nvme-ep/run-nvme-script-test.sh)
 xio_add_bash_syntax_test(

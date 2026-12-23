@@ -19,6 +19,13 @@ xio_add_test(
 )
 
 xio_add_test(
+  NAME test-xio-print-stats
+  SOURCE test-xio-print-stats.hip
+  LABELS unit common
+  TIMEOUT 30
+)
+
+xio_add_test(
   NAME test-xio-env
   SOURCE test-xio-env.hip
   LABELS unit common

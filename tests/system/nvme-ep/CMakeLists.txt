@@ -150,6 +150,15 @@ set(_smoke_common
   --access-pattern random --lbas-per-io 1
   --lfsr-seed 32 --read-io 23 --queue-length 128)
 
+# Configurations nvme-ep has to refuse, each with its message. No I/O.
+xio_add_script_test(
+  NAME nvme-bad-config
+  SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-nvme-ep-bad-config.sh
+  LABELS hardware nvme smoke
+  TIMEOUT 300
+  ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+)
+
 xio_add_script_test(
   NAME nvme-smoke-batch-1
   SCRIPT ${_smoke_wrapper}
@@ -723,6 +732,49 @@ xio_add_script_test(
   ARGS --kv-op store --key testkey0 --memory-mode 8 --write-io 16 --batch-size 1
   ENVIRONMENT "XIO_TESTER=${_xio_tester}"
 )
+
+# Wavefront KV: a manifest of keys, several commands to a doorbell ring. One
+# thread of the kernel writes each command and thread 0 rings and reaps. The
+# value buffer holds a slot for each key of a batch. A run that completes
+# fewer commands than it was asked for fails, so a kernel that does nothing
+# does not pass.
+set(_kv_wavefront_args
+  --keys wfk0 wfk1 wfk2 wfk3 --value-size 4096 --data-buffer-size 16384)
+
+xio_add_script_test(
+  NAME nvme-kv-wavefront-store
+  SCRIPT ${_kv_wrapper}
+  LABELS hardware nvme kv verify gpu
+  TIMEOUT 120
+  ARGS --kv-op store ${_kv_wavefront_args} --memory-mode 0 --write-io 4
+    --batch-size 4
+  ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+)
+
+# The four values back in one batch, into host memory.
+xio_add_script_test(
+  NAME nvme-kv-wavefront-retrieve
+  SCRIPT ${_kv_wrapper}
+  LABELS hardware nvme kv verify gpu
+  TIMEOUT 120
+  ARGS --kv-op retrieve ${_kv_wavefront_args} --memory-mode 0 --read-io 4
+    --batch-size 4
+  ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+)
+
+# In two batches of two, into device memory.
+xio_add_script_test(
+  NAME nvme-kv-wavefront-retrieve-mode8
+  SCRIPT ${_kv_wrapper}
+  LABELS hardware nvme kv verify gpu
+  TIMEOUT 120
+  ARGS --kv-op retrieve ${_kv_wavefront_args} --memory-mode 8 --read-io 4
+    --batch-size 2
+  ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+)
+set_tests_properties(
+  nvme-kv-wavefront-retrieve nvme-kv-wavefront-retrieve-mode8
+  PROPERTIES DEPENDS nvme-kv-wavefront-store)
 
 # Roundtrip data-integrity: store 4 keys with distinct LFSR patterns,
 # cross-check via SPDK kvdev_mem_get_entry, then retrieve in reverse order

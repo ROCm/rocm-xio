@@ -59,10 +59,18 @@ fi
 
 # ---- run -----------------------------------------------------------------
 
-# Prepend value-size and data-buffer-size caps. An explicit --value-size
-# or --data-buffer-size in "$@" overrides these because xio-tester uses
-# the last occurrence of a flag.
+# Value-size and data-buffer-size caps, for a caller that gives neither:
+# xio-tester refuses an option given twice.
 KV_MAX_VALUE=65536
+SIZE_ARGS=()
+case " $* " in
+    *" --value-size "*) ;;
+    *) SIZE_ARGS+=(--value-size "$KV_MAX_VALUE") ;;
+esac
+case " $* " in
+    *" --data-buffer-size "*) ;;
+    *) SIZE_ARGS+=(--data-buffer-size "$KV_MAX_VALUE") ;;
+esac
 
 # Add --pci-mmio-bridge when the rocjitsu/vfio-user CI environment sets
 # XIO_FORCE_PCI_MMIO_BRIDGE=1 (or USE_PCI_MMIO_BRIDGE=1). On rocjitsu,
@@ -83,7 +91,6 @@ fi
 exec "$XIO_TESTER" nvme-ep \
     --controller "$KV_CTRL" \
     --namespace  "$KV_NSID" \
-    --value-size "$KV_MAX_VALUE" \
-    --data-buffer-size "$KV_MAX_VALUE" \
+    "${SIZE_ARGS[@]}" \
     ${PCI_MMIO_BRIDGE_ARG:+"$PCI_MMIO_BRIDGE_ARG"} \
     "$@"
