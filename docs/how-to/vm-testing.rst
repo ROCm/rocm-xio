@@ -278,17 +278,20 @@ Key-Value namespace. It then runs one of the
 ==================  ==================================================
 Job                 What runs
 ==================  ==================================================
-``test-ep``         ``test-ep`` with GPU-driven queues
+``test-ep``         ``test-ep`` with GPU-driven queues, in host memory
+                    and in VRAM
 ``nvme-ep-lba``     ``nvme-ep`` on QEMU's drive: the GPU writes the
                     commands and rings the doorbells; host and VRAM
                     buffers, batches, PRP lists, data verification
 ``nvme-ep-lba-4k``  The same on a drive with 4096-byte blocks
 ``nvme-ep-kv``      NVMe Key-Value on the SPDK controller, a command at
-                    a time and a batch of keys to a doorbell ring
+                    a time and a batch of keys to a doorbell ring; the
+                    queues and the values in host memory and in VRAM
 ``rdma-ep``         ``rdma-ep`` loopback on the emulated NIC: a GPU
                     kernel posts the work requests and rings the NIC.
                     Those tests run last and do not fail the job
-``sdma-ep``         ``sdma-ep`` unit tests; no GPU
+``sdma-ep``         ``sdma-ep`` unit tests, the queue reservation a
+                    kernel makes, and host-initiated channels
 ==================  ==================================================
 
 Two fleet overlays are layered on the flavor.

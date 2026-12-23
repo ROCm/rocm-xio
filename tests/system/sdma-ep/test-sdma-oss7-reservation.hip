@@ -10,7 +10,9 @@
 #include "sdma_device.hpp"
 #include "xio-test-assert.h"
 
-namespace {
+// Nothing here is in an unnamed namespace: built with -fgpu-rdc, a kernel
+// with internal linkage is launched with null arguments on the emulated GPU.
+
 // Only the producer runs. Each queue field, including the doorbell, lives
 // in ordinary device memory so the host can inspect the published offsets.
 struct TestQueue {
@@ -26,7 +28,6 @@ __global__ void enqueue(TestQueue* q, bool signal) {
   xio::sdma_ep::putSignal(handle, &q->dst, &q->src, sizeof(q->src),
                           signal ? &q->signal : nullptr);
 }
-} // namespace
 
 int main() {
   int devices = 0;

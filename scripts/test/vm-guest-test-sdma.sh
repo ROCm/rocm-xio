@@ -23,6 +23,9 @@
 #   OFFLOAD_ARCH  GPU arch to compile for (default: gfx1250)
 #   CTEST_LABEL   ctest label regex (default: sdma)
 #   SKIP_GPU      Set to 1 to skip GPU bring-up and GPU tests
+#   SDMA_SMOKE    Set to 1 to run the xio-tester sdma-ep smoke test, in
+#                 which a GPU kernel submits the copy (default: 0, see
+#                 below)
 
 set -euo pipefail
 
@@ -83,23 +86,32 @@ if [ "${SKIP_GPU}" = "1" ]; then
     exit 0
 fi
 
-# --------------------------------------------------------------
-# Single-GPU smoke test: SDMA GPU → pinned host
-# --------------------------------------------------------------
-banner "Running sdma-ep single-GPU smoke test (--to-host)"
+# Off by default. The smoke test submits from a GPU kernel, which ends in a
+# store to the doorbell of the kernel's own GPU, and the pinned rocjitsu
+# never retires that store: the run hangs. rocjitsu with rocm-systems
+# #18614 to #18642 retires it, and the run passes there (2026-12-23); only
+# the first eight of those are in develop.
+if [ "${SDMA_SMOKE:-0}" = "1" ]; then
+    # --------------------------------------------------------------
+    # Single-GPU smoke test: SDMA GPU → pinned host
+    # --------------------------------------------------------------
+    banner "Running sdma-ep single-GPU smoke test (--to-host)"
 
-XIO_TESTER="${BUILD_DIR}/xio-tester"
+    XIO_TESTER="${BUILD_DIR}/xio-tester"
 
-# --to-host: single GPU, SDMA from device memory to pinned host memory.
-# -n 10:      10 transfers; -v: verbose; --verify: LFSR data check.
-timeout --kill-after=30 120 \
-    sudo env \
-    HSA_FORCE_FINE_GRAIN_PCIE=1 \
-    "${XIO_TESTER}" sdma-ep p2p \
-        --to-host \
-        --iterations 10 \
-        --verify \
-        --verbose
+    # --to-host: single GPU, SDMA from device memory to pinned host memory.
+    # -n 10:      10 transfers; -v: verbose; --verify: LFSR data check.
+    timeout --kill-after=30 120 \
+        sudo env \
+        HSA_FORCE_FINE_GRAIN_PCIE=1 \
+        "${XIO_TESTER}" sdma-ep p2p \
+            --to-host \
+            --iterations 10 \
+            --verify \
+            --verbose
+else
+    banner "GPU smoke test not asked for (SDMA_SMOKE=1 runs it)"
+fi
 
 # --------------------------------------------------------------
 # Integration: sdma-ep-p2p (build + skip-if-no-P2P run via ctest)

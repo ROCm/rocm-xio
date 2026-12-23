@@ -101,6 +101,18 @@ timeout --kill-after=30 120 \
         --verify \
         --verbose
 
+# The queues in device memory (mode 3), then the data buffer too (mode 11).
+for mode in 3 11; do
+    timeout --kill-after=30 120 \
+        sudo env \
+        HSA_FORCE_FINE_GRAIN_PCIE=1 \
+        "${XIO_TESTER}" test-ep \
+            -n 32 \
+            --threads 4 \
+            --memory-mode "${mode}" \
+            --verify
+done
+
 # --------------------------------------------------------------
 # Integration: sdma-ep-p2p (build + skip-if-no-P2P run via ctest)
 # --------------------------------------------------------------
