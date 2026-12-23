@@ -17,3 +17,12 @@
 # This file sits beside the configured trivy.yml, so the scan uses it.
 # A .trivyignore at the repository root applies only when this file is
 # absent; the two are never merged.
+
+# docutils 0.21.2, pinned in docs/sphinx/requirements.txt. Both are fixed in
+# 0.23.1, which needs Sphinx 9.2 and with it Python 3.13; the docs are built
+# with Python 3.12 (docs-check.yml, fio-engine-benchmark.yml,
+# .readthedocs.yaml). Both need an attacker who supplies reStructuredText.
+# The docs build reads this repository's own sources and writes HTML: the
+# LaTeX writer of CVE-2026-144963 never runs.
+CVE-2026-144963 exp:2027-03-31
+CVE-2026-144966 exp:2027-03-31
