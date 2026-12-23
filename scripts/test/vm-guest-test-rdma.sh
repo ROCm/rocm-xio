@@ -10,9 +10,8 @@
 # RDMA NIC, both presented over vfio-user. Run this in the guest.
 #
 # Exercises the rdma-ep loopback path on the NIC's loopback backend,
-# which reflects RDMA packets back to the sender. Under the emulated GPU
-# rdma-ep does not set up GPU-owned queues yet: it runs its loopback
-# through CPU verbs on the same queue pair.
+# which reflects RDMA packets back to the sender: a GPU kernel writes the
+# work requests to the queue pair and rings the NIC's doorbell.
 #
 # Environment variables:
 #   SRC_DIR       rocm-xio source tree (default: ~/rocm-xio)
@@ -31,12 +30,14 @@ BUILD_DIR="${BUILD_DIR:-${SRC_DIR}/build}"
 OFFLOAD_ARCH="${OFFLOAD_ARCH:-gfx1250}"
 CTEST_LABEL="${CTEST_LABEL:-rdma}"
 # Left out of the default run:
-#   test-rdma-loopback*, rdma-xio-loopback-*  GPU-direct loopback through
-#       GPU-owned queues, which rdma-ep does not set up under the emulated
-#       GPU.
+#   rdma-ep-num-queues-N, rdma-ep-batch-N-queues-N  Each GPU doorbell is a
+#       message from the rocjitsu server to QEMU, and QEMU's vfio-user
+#       client has no twin-socket support: a doorbell that crosses a
+#       command from QEMU on the one socket ends the GPU's session. Several
+#       queues ringing at once make that likely.
 #   rdma-write-bw-loopback  The guest image's ib_write_bw is built against
 #       its own rdma-core and does not load the patched one built here.
-CTEST_EXCLUDE="${CTEST_EXCLUDE-test-rdma-loopback|rdma-xio-loopback|rdma-write-bw-loopback}"
+CTEST_EXCLUDE="${CTEST_EXCLUDE-rdma-ep-num-queues|rdma-ep-batch-[0-9]+-queues|rdma-write-bw-loopback}"
 SKIP_GPU="${SKIP_GPU:-0}"
 VENDOR="${VENDOR:-ionic}"
 
@@ -66,6 +67,7 @@ cmake --build "${BUILD_DIR}" \
             test-rdma-common test-rdma-backend-config test-bnxt-sizing \
             test-dmabuf-verdict test-ibv-wrapper-dmabuf test-rdma-psn \
             test-rdma-2node test-rdma-completion-errors \
+            test-rdma-loopback \
     --parallel "$(( $(nproc) > 2 ? 2 : $(nproc) ))"
 
 load_kernel_module
@@ -129,7 +131,6 @@ timeout --kill-after=30 1000 \
     VENDOR="${VENDOR}" \
     ROCXIO_RDMA_DEVICE="${RDMA_DEVICE}" \
     PROVIDER="${VENDOR}" \
-    ROCXIO_ROCJITSU=1 \
     HSA_FORCE_FINE_GRAIN_PCIE=1 \
     ctest "${ctest_args[@]}"
 

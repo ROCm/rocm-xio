@@ -310,12 +310,6 @@ list(FILTER ENDPOINT_SOURCES EXCLUDE REGEX
 # Filter out vendor backend files (they are added conditionally based on GDA_* options)
 list(FILTER ENDPOINT_SOURCES EXCLUDE REGEX
   "${ENDPOINTS_DIR}/rdma-ep/(bnxt|mlx5|ionic|rocm-ernic)/.*-backend\\.cpp")
-# Filter out cpu-loopback.hip unless GDA_IONIC is enabled: it requires
-# libibverbs-dev (infiniband/verbs.h) which is not present in non-ionic builds.
-if(NOT GDA_IONIC)
-  list(FILTER ENDPOINT_SOURCES EXCLUDE REGEX
-    "${ENDPOINTS_DIR}/rdma-ep/cpu-loopback\\.hip")
-endif()
 list(FILTER ENDPOINT_SOURCES EXCLUDE REGEX
   "${ENDPOINTS_DIR}/rdma-ep/mlx5/mlx5-devx\\.cpp")
 list(APPEND LIB_SOURCES ${ENDPOINT_SOURCES})
@@ -332,13 +326,6 @@ list(APPEND LIB_SOURCES
 list(APPEND LIB_SOURCES
   ${ENDPOINTS_DIR}/rdma-ep/gda-backend.cpp
 )
-# cpu-loopback.hip uses infiniband/verbs.h directly and requires libibverbs-dev.
-# Only compile it when GDA_IONIC is enabled (which already depends on libibverbs).
-if(GDA_IONIC)
-  list(APPEND LIB_SOURCES
-    ${ENDPOINTS_DIR}/rdma-ep/cpu-loopback.hip
-  )
-endif()
 
 # Add BNXT vendor backend (always compiled, conditionally active via GDA_BNXT)
 if(GDA_BNXT)

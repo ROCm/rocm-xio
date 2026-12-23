@@ -313,7 +313,7 @@ if [ "$XIO_SPDK_TEST_GPU" = 1 ]; then
   # which the GPU's doorbell store reaches the NVMe BAR; see
   # scripts/test/qemu-tool-peer-mmio.xml.
   banner "gpu engine"
-  sudo env LD_LIBRARY_PATH=/opt/rocm/lib ROCXIO_ROCJITSU=1 \
+  sudo env LD_LIBRARY_PATH=/opt/rocm/lib \
     HSA_FORCE_FINE_GRAIN_PCIE=1 timeout -s KILL 300 \
     "$BUILD/xio-spdk-io" --socket "$SOCK" --bdev Xio0n1 --engine gpu \
     --rw verify --bs 4k --size 1m --offset 3500m --depth 4 | tee "$LOG/io.txt"

@@ -692,22 +692,6 @@ void freeDeviceMemoryPair(void* host_ptr, void* device_ptr) {
   freeDeviceMemory(device_ptr, XIO_DEVICE_MEM_HIP);
 }
 
-// Returns true when running inside a rocjitsu emulated GPU guest.
-// Checks the amdgpu emu_mode sysfs parameter AND the ROCXIO_ROCJITSU env var.
-// Set ROCXIO_ROCJITSU=1 in the guest environment as a reliable fallback when
-// sysfs is unreadable (e.g. different kernel or permission issues).
-static bool is_rocjitsu() {
-  if (getenv("ROCXIO_ROCJITSU") != nullptr)
-    return true;
-  int emu_mode = 0;
-  FILE* f = fopen("/sys/module/amdgpu/parameters/emu_mode", "r");
-  if (f) {
-    (void)fscanf(f, "%d", &emu_mode);
-    fclose(f);
-  }
-  return emu_mode != 0;
-}
-
 // ---------------------------------------------------------------------------
 // Physically contiguous host memory for the queues of an emulated controller
 // ---------------------------------------------------------------------------
@@ -874,35 +858,16 @@ hipError_t allocHostMemory(size_t size, void** ptr, const char* label,
     return hipErrorInvalidValue;
   }
 
-  // Under the rocjitsu emulated GPU every host allocation takes the PLAIN
-  // path below, whatever the caller asked for.
-  const bool emulated = is_rocjitsu();
-  if (!(flags & XIO_HOST_MEM_PLAIN) && emulated) {
-    flags = (flags & ~(XIO_HOST_MEM_MAPPED | XIO_HOST_MEM_COHERENT |
-                       XIO_HOST_MEM_DEFAULT | XIO_HOST_MEM_PINNED)) |
-            XIO_HOST_MEM_PLAIN;
-  }
-
   if (flags & XIO_HOST_MEM_PLAIN) {
-    // Plain page-aligned heap memory. Under rocjitsu it is HIP-mapped
-    // memory instead, because the emulated GPU reaches only what HIP has
-    // mapped, and locked so that getPhysAddr() resolves it.
+    // Plain page-aligned heap memory, which HIP knows nothing of: for what
+    // only the CPU reads and writes. A GPU reaches it only where the driver
+    // faults host memory in for it, so memory a kernel uses is asked for
+    // with another flag, or registered with HIP by the caller.
     *ptr = nullptr;
-    if (emulated) {
-      hipError_t herr = hipHostMalloc(ptr, size, hipHostMallocMapped);
-      if (herr != hipSuccess || !*ptr) {
-        ROCXIO_LOG_WARN("%s: hipHostMalloc failed (%s); using plain memory, "
-                        "which the emulated GPU cannot reach\n",
-                        label, hipGetErrorString(herr));
-        *ptr = nullptr;
-      }
-    }
-    if (!*ptr && (posix_memalign(ptr, 4096, size) != 0 || !*ptr)) {
+    if (posix_memalign(ptr, 4096, size) != 0 || !*ptr) {
       std::cerr << "Error: (" << label << "): allocation failed" << std::endl;
       return hipErrorMemoryAllocation;
     }
-    if (emulated)
-      (void)mlock(*ptr, size);
     memset(*ptr, 0, size);
     return hipSuccess;
   }
@@ -966,28 +931,8 @@ void freeHostMemory(void* ptr, unsigned flags) {
   if (isContigHostQueue(ptr))
     return;
 
-  // Mirror the alloc-side redirect: under rocjitsu every host allocation
-  // took the PLAIN path.
-  if (!(flags & XIO_HOST_MEM_PLAIN)) {
-    if (is_rocjitsu())
-      flags = (flags & ~(XIO_HOST_MEM_MAPPED | XIO_HOST_MEM_COHERENT |
-                         XIO_HOST_MEM_DEFAULT | XIO_HOST_MEM_PINNED)) |
-              XIO_HOST_MEM_PLAIN;
-  }
-
   if (flags & XIO_HOST_MEM_PLAIN) {
-    /* hipHostFree crashes jemalloc when called on a posix_memalign pointer
-     * because jemalloc is used internally by the ROCm runtime and doesn't
-     * own that pointer.  Use hipPointerGetAttributes to distinguish HIP-owned
-     * allocations from plain heap ones before deciding which free to call. */
-    hipPointerAttribute_t attr = {};
-    hipError_t attr_err = hipPointerGetAttributes(&attr, ptr);
-    if (attr_err == hipSuccess && attr.type == hipMemoryTypeHost &&
-        attr.hostPointer == ptr) {
-      (void)hipHostFree(ptr);
-    } else {
-      free(ptr);
-    }
+    free(ptr);
     return;
   }
 
@@ -1959,14 +1904,10 @@ __host__ int setupQueueForGpu(size_t size, bool is_device, uint32_t nvme_bdf,
   bool hip_registered = false;
 
   // Step 1: Allocate queue memory.
-  // For rocjitsu (emulated NVMe, is_emulated=true) use plain malloc rather
-  // than hipHostMallocMapped: HMM-backed hipHostMallocMapped memory does not
-  // appear in /proc/self/pagemap (page-not-present), so getPhysAddr() falls
-  // back to returning the virtual address.  The kprobe then injects a virtual
-  // address as PRP1 into SPDK's CREATE_SQ/CQ, which SPDK cannot use as a GPA.
-  // Plain malloc memory IS present in pagemap and getPhysAddr() returns the
-  // correct GPA.  On rocjitsu the GPU kernel runs as host CPU code, so any
-  // CPU-accessible pointer is also GPU-accessible.
+  // An emulated controller (is_emulated) is given the queue as a guest
+  // physical address, which is read from /proc/self/pagemap: the memory has
+  // to be present there and stay where it is, as well as being memory a
+  // kernel can write to.
   {
     // A queue of more than one page is created as physically contiguous
     // (PC=1), so it has to be: take it from a huge page.
@@ -1988,19 +1929,21 @@ __host__ int setupQueueForGpu(size_t size, bool is_device, uint32_t nvme_bdf,
                       size);
       return 0;
     }
+    // One page is contiguous by itself: HIP-mapped host memory, which a
+    // kernel reaches, locked so that its page is in the pagemap.
     if (!is_device && is_emulated) {
-      void* plain = nullptr;
-      hipError_t perr = allocHostMemory(size, &plain, queue_name,
-                                        XIO_HOST_MEM_PLAIN);
-      if (perr == hipSuccess && plain) {
-        memset(plain, 0, size);
-        setup->virt = plain;
-        setup->gpu = plain;
-        setup->phys = getPhysAddr(plain);
+      void* page = nullptr;
+      hipError_t perr = allocHostMemory(size, &page, queue_name,
+                                        XIO_HOST_MEM_MAPPED);
+      if (perr == hipSuccess && page) {
+        (void)mlock(page, size);
+        setup->virt = page;
+        setup->gpu = page;
+        setup->phys = getPhysAddr(page);
         if (setup->phys == 0)
-          setup->phys = reinterpret_cast<uint64_t>(plain);
-        ROCXIO_LOG_INFO("%s (rocjitsu plain): virt=%p phys=0x%llx\n",
-                        queue_name, plain, (unsigned long long)setup->phys);
+          setup->phys = reinterpret_cast<uint64_t>(page);
+        ROCXIO_LOG_INFO("%s (one page): virt=%p phys=0x%llx\n", queue_name,
+                        page, (unsigned long long)setup->phys);
         return 0;
       }
     }
@@ -2018,20 +1961,9 @@ __host__ int setupQueueForGpu(size_t size, bool is_device, uint32_t nvme_bdf,
     memset(setup->virt, 0, size);
   }
 
-  // Step 2: Reallocate with coherent memory if host memory.
-  // Skip when the GPU is rocjitsu (emulated GPU, clock rate = 0 KHz): on
-  // rocjitsu hipHostMallocCoherent uses a physical address domain that differs
-  // from what /proc/self/pagemap reports, so the kprobe injects the wrong GPA
-  // into SPDK's CREATE_SQ/CQ and SPDK reads zeros from the SQ.  Plain
-  // hipHostMallocMapped pagemap-derived GPA IS correct for rocjitsu because
-  // the GPU kernel runs as host CPU code and writes to the same physical pages
-  // the CPU sees.  On real AMD GPU hardware the clock rate is always > 0, so
-  // this path is not taken and coherent reallocation is unchanged.
+  // Step 2: Reallocate with coherent memory if host memory. Not for an
+  // emulated controller, whose queues were made above.
   if (!is_device && !is_emulated) {
-    // Skip coherent reallocation on rocjitsu (is_emulated=true): coherent
-    // memory uses a physical address domain that differs from pagemap, causing
-    // the kprobe to inject the wrong GPA.  On real hardware (is_emulated=false)
-    // use coherent memory for GPU visibility.
     setup->uses_coherent = reallocateQueue(&setup->virt, size, queue_name);
   }
 
@@ -2670,100 +2602,55 @@ __host__ int mapPciBar(uint32_t pci_bdf, uint8_t bar, void** bar_cpu,
   // Fallback: use hsa_amd_memory_lock for MMIO pages that
   // hipHostRegisterIoMemory cannot handle (typical on real hardware where the
   // kernel refuses to pin I/O PFNs via get_user_pages — see issue #167).
-  //
-  // On rocjitsu with local-vram-fix QEMU (vram-dev wiring), path 1 above
-  // succeeds.  This fallback is reached only when that path fails, e.g. on
-  // older rocjitsu images without vram-dev or on real hardware.  The
-  // emu_mode branch reads the raw BAR GPA as a last resort.
   if (!gpu_ptr) {
-    int emu_mode = 0;
-    FILE* emu_f = fopen("/sys/module/amdgpu/parameters/emu_mode", "r");
-    if (emu_f) {
-      (void)fscanf(emu_f, "%d", &emu_mode);
-      fclose(emu_f);
+    hsa_status_t status = hsa_init();
+    if (status != HSA_STATUS_SUCCESS && status != (hsa_status_t)0x1001) {
+      ROCXIO_LOG_ERROR("hsa_init failed for BAR%u: %d\n", bar, status);
+      munmap(mapped, bar_size);
+      return -EIO;
     }
 
-    if (emu_mode) {
-      /* On rocjitsu, GPU stores to the BAR GPA trigger vfu_mmio_write.
-       * Read the GPA from the sysfs resource file. */
-      uint64_t bar_gpa = 0;
-      {
-        char res_path[256];
-        uint16_t dom = (pci_bdf >> 16) & 0xFFFF;
-        uint8_t bus = (pci_bdf >> 8) & 0xFF;
-        uint8_t dev = (pci_bdf >> 3) & 0x1F;
-        uint8_t fun = pci_bdf & 0x7;
-        snprintf(res_path, sizeof(res_path),
-                 "/sys/bus/pci/devices/%04x:%02x:%02x.%x/resource", dom, bus,
-                 dev, fun);
-        FILE* rf = fopen(res_path, "r");
-        if (rf) {
-          unsigned long s = 0, e = 0, f = 0;
-          for (uint8_t i = 0; i <= bar; i++) {
-            if (fscanf(rf, "0x%lx 0x%lx 0x%lx\n", &s, &e, &f) != 3) {
-              s = 0;
-              break;
-            }
-            if (i == bar) {
-              bar_gpa = s;
-              break;
-            }
-          }
-          fclose(rf);
+    hsa_agent_t gpu_agent = {0};
+    hsa_iterate_agents(
+      [](hsa_agent_t agent, void* data) -> hsa_status_t {
+        hsa_device_type_t dev_type;
+        if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type) ==
+              HSA_STATUS_SUCCESS &&
+            dev_type == HSA_DEVICE_TYPE_GPU) {
+          *(hsa_agent_t*)data = agent;
+          return HSA_STATUS_INFO_BREAK;
         }
-      }
-      gpu_ptr = bar_gpa ? reinterpret_cast<void*>(bar_gpa) : mapped;
-      fprintf(stderr, "mapPciBar emu: BAR%u GPA=0x%lx\n", bar, bar_gpa);
-    } else {
-      hsa_status_t status = hsa_init();
-      if (status != HSA_STATUS_SUCCESS && status != (hsa_status_t)0x1001) {
-        ROCXIO_LOG_ERROR("hsa_init failed for BAR%u: %d\n", bar, status);
-        munmap(mapped, bar_size);
-        return -EIO;
-      }
+        return HSA_STATUS_SUCCESS;
+      },
+      &gpu_agent);
 
-      hsa_agent_t gpu_agent = {0};
-      hsa_iterate_agents(
-        [](hsa_agent_t agent, void* data) -> hsa_status_t {
-          hsa_device_type_t dev_type;
-          if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &dev_type) ==
-                HSA_STATUS_SUCCESS &&
-              dev_type == HSA_DEVICE_TYPE_GPU) {
-            *(hsa_agent_t*)data = agent;
-            return HSA_STATUS_INFO_BREAK;
-          }
-          return HSA_STATUS_SUCCESS;
-        },
-        &gpu_agent);
-
-      if (gpu_agent.handle == 0) {
-        ROCXIO_LOG_ERROR("No GPU agent found for BAR%u\n", bar);
-        munmap(mapped, bar_size);
-        return -ENODEV;
-      }
-
-      status = hsa_amd_memory_lock(mapped, bar_size, &gpu_agent, 1, &gpu_ptr);
-      if (status != HSA_STATUS_SUCCESS) {
-        /*
-         * Both hipHostRegister(IoMemory) and hsa_amd_memory_lock failed for
-         * this PCI BAR mmap.  PCI BAR pages are non-paged I/O PFNs
-         * (VMA_REMAP_FLAGS) that the HIP/HSA stack cannot pin via
-         * get_user_pages().  See GitHub issue #167 for details.
-         */
-        ROCXIO_LOG_ERROR("hsa_amd_memory_lock failed for BAR%u: HSA status "
-                         "0x%x.\n"
-                         "  PCI BAR sysfs mmaps use non-paged I/O PFNs that "
-                         "neither hipHostRegister(IoMemory) nor "
-                         "hsa_amd_memory_lock can pin on this GPU.\n"
-                         "  See https://github.com/ROCm/rocm-xio/issues/167 "
-                         "for workarounds.\n",
-                         bar, (unsigned)status);
-        munmap(mapped, bar_size);
-        return -EIO;
-      }
-
-      ROCXIO_LOG_INFO("PCI BAR%u registered via hsa_amd_memory_lock\n", bar);
+    if (gpu_agent.handle == 0) {
+      ROCXIO_LOG_ERROR("No GPU agent found for BAR%u\n", bar);
+      munmap(mapped, bar_size);
+      return -ENODEV;
     }
+
+    status = hsa_amd_memory_lock(mapped, bar_size, &gpu_agent, 1, &gpu_ptr);
+    if (status != HSA_STATUS_SUCCESS) {
+      /*
+       * Both hipHostRegister(IoMemory) and hsa_amd_memory_lock failed for
+       * this PCI BAR mmap.  PCI BAR pages are non-paged I/O PFNs
+       * (VMA_REMAP_FLAGS) that the HIP/HSA stack cannot pin via
+       * get_user_pages().  See GitHub issue #167 for details.
+       */
+      ROCXIO_LOG_ERROR("hsa_amd_memory_lock failed for BAR%u: HSA status "
+                       "0x%x.\n"
+                       "  PCI BAR sysfs mmaps use non-paged I/O PFNs that "
+                       "neither hipHostRegister(IoMemory) nor "
+                       "hsa_amd_memory_lock can pin on this GPU.\n"
+                       "  See https://github.com/ROCm/rocm-xio/issues/167 "
+                       "for workarounds.\n",
+                       bar, (unsigned)status);
+      munmap(mapped, bar_size);
+      return -EIO;
+    }
+
+    ROCXIO_LOG_INFO("PCI BAR%u registered via hsa_amd_memory_lock\n", bar);
   }
 
   ROCXIO_LOG_INFO("PCI BAR%u GPU pointer obtained: %p "
@@ -3411,34 +3298,18 @@ __host__ hipError_t allocateGpuAccessibleBuffer(
     // bulk Store content lands as a partial prefix. Fine-grained coherence
     // makes GPU writes globally visible.
     //
-    // Exception for rocjitsu (wall clock = 0 KHz): both hipHostMallocMapped
-    // and hipHostMallocCoherent use HMM-backed memory whose pages do not
-    // appear in /proc/self/pagemap, so getPhysAddr() cannot return the correct
-    // GPA.  On rocjitsu the GPU kernel runs as host CPU code, so plain malloc
-    // IS accessible and its pagemap GPA IS where the CPU writes land.
-    bool rocjitsu_plain = is_emulated_top;
-
-    if (rocjitsu_plain) {
+    // Exception for an emulated controller, which is given guest physical
+    // addresses read from /proc/self/pagemap: the buffer has to be present
+    // there and stay where it is. HIP-mapped host memory, which a kernel
+    // reaches, locked.
+    if (is_emulated_top) {
       hipError_t perr = allocHostMemory(size, &bufferInfo->hostPtr,
-                                        "GPU accessible buffer (rocjitsu)",
-                                        XIO_HOST_MEM_PLAIN);
+                                        "GPU accessible buffer (emulated "
+                                        "controller)",
+                                        XIO_HOST_MEM_MAPPED);
       if (perr != hipSuccess || !bufferInfo->hostPtr)
         return perr ? perr : hipErrorMemoryAllocation;
-      // Touch all pages to fault them in before pagemap lookup.
-      memset(bufferInfo->hostPtr, 0, size);
-      /* Ensure the buffer is GPU-accessible via hipHostGetDevicePointer.
-       * hipHostMalloc(hipHostMallocMapped) is already HIP-registered; if
-       * hipHostRegister returns hipErrorAlreadyMapped, that is expected and
-       * harmless — hipHostGetDevicePointer still works. */
-      hipError_t reg_err = hipHostRegister(bufferInfo->hostPtr, size,
-                                           hipHostRegisterMapped);
-      if (reg_err != hipSuccess && reg_err != hipErrorAlreadyMapped) {
-        ROCXIO_LOG_WARN("hipHostRegister for GPU buffer failed: %s\n",
-                        hipGetErrorString(reg_err));
-      }
-      /* Clear the stale hipErrorAlreadyMapped so it doesn't pollute the HIP
-       * error state before kernel launch. */
-      (void)hipGetLastError();
+      (void)mlock(bufferInfo->hostPtr, size);
       void* gpu_va = nullptr;
       if (hipHostGetDevicePointer(&gpu_va, bufferInfo->hostPtr, 0) ==
             hipSuccess &&
@@ -3449,10 +3320,10 @@ __host__ hipError_t allocateGpuAccessibleBuffer(
       bufferInfo->dmaAddr = getPhysAddr(bufferInfo->hostPtr);
       if (!bufferInfo->dmaAddr)
         bufferInfo->dmaAddr = reinterpret_cast<uint64_t>(bufferInfo->hostPtr);
-      ROCXIO_LOG_INFO(
-        "  Data buffer (rocjitsu plain): virt=%p gpu=%p phys=0x%016llx\n",
-        bufferInfo->hostPtr, bufferInfo->gpuPtr,
-        (unsigned long long)bufferInfo->dmaAddr);
+      ROCXIO_LOG_INFO("  Data buffer (emulated controller): virt=%p gpu=%p "
+                      "phys=0x%016llx\n",
+                      bufferInfo->hostPtr, bufferInfo->gpuPtr,
+                      (unsigned long long)bufferInfo->dmaAddr);
     } else {
       hipError_t buf_err = allocHostMemory(size, &bufferInfo->hostPtr,
                                            "GPU accessible buffer host",
@@ -3522,8 +3393,8 @@ __host__ hipError_t allocateGpuAccessibleBuffer(
     ROCXIO_LOG_INFO("  GPU can write directly to this buffer\n");
     ROCXIO_LOG_INFO("  NVMe can DMA from this buffer\n");
 
-    // GPU pointer: already set for rocjitsu plain path.
-    if (!rocjitsu_plain) {
+    // GPU pointer: already set for an emulated controller.
+    if (!is_emulated_top) {
       hipPointerAttribute_t attr;
       hipError_t attr_err = hipPointerGetAttributes(&attr, bufferInfo->hostPtr);
       if (attr_err != hipSuccess) {

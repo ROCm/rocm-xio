@@ -66,10 +66,6 @@ gpu_bringup() {
         return 0
     fi
 
-    # Signal rocjitsu emulated GPU to all xio-common helpers so they use
-    # posix_memalign instead of hipHostMalloc (which triggers WARN_ON).
-    export ROCXIO_ROCJITSU=1
-
     # qemu-tool-action's gpu input may already have staged the firmware and
     # loaded amdgpu; probing again would reload it under a live KFD.
     if [ -d /sys/class/kfd/kfd/topology/nodes/1 ]; then
@@ -99,11 +95,7 @@ gpu_bringup() {
         grep -E '^(gfx_target_version|simd_count|vendor_id|device_id) ' \
             "${node}/properties" || true
     done
-    # Skip rocminfo on rocjitsu: it triggers amdgpu_vm_make_compute WARN_ON
-    # which corrupts the guest page cache and causes all subsequent test
-    # invocations to segfault in libhsa/libdrm/libc.
-    if command -v rocminfo > /dev/null && \
-       [ "$(cat /sys/module/amdgpu/parameters/emu_mode 2>/dev/null || echo 0)" = "0" ]; then
+    if command -v rocminfo > /dev/null; then
         rocminfo | grep -E 'Name:|gfx' || true
     fi
 }

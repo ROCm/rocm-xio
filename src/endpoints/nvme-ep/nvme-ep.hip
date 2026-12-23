@@ -2802,32 +2802,16 @@ __host__ std::string validateConfig(nvmeEpConfig* config) {
   // by queueSize - 1 (max in-flight SQEs).  It may span
   // multiple wavefronts within one thread block.
   if (config->ioParams.batchSize > 1) {
-    // Skip GPU device queries on rocjitsu emulated GPU: hipGetDevice triggers
-    // lazy hipInit → amdgpu_vm_make_compute WARN_ON → page cache corruption.
-    // The CPU-only kmod relay path doesn't use GPU kernels so the waveSize and
-    // maxBlockSize constraints don't apply; use safe sentinel values instead.
-    uint32_t waveSize = 64;
-    uint32_t maxBlockSize = 1024;
-    {
-      int emu_mode = 0;
-      FILE* f = fopen("/sys/module/amdgpu/parameters/emu_mode", "r");
-      if (f) {
-        (void)fscanf(f, "%d", &emu_mode);
-        fclose(f);
-      }
-      if (!emu_mode) {
-        int deviceId = 0;
-        hipError_t hip_err = hipGetDevice(&deviceId);
-        if (hip_err != hipSuccess)
-          return "Failed to query current HIP device";
-        hipDeviceProp_t deviceProp;
-        hip_err = hipGetDeviceProperties(&deviceProp, deviceId);
-        if (hip_err != hipSuccess)
-          return "Failed to query HIP device properties";
-        waveSize = (uint32_t)deviceProp.warpSize;
-        maxBlockSize = (uint32_t)deviceProp.maxThreadsPerBlock;
-      }
-    }
+    int deviceId = 0;
+    hipError_t hip_err = hipGetDevice(&deviceId);
+    if (hip_err != hipSuccess)
+      return "Failed to query current HIP device";
+    hipDeviceProp_t deviceProp;
+    hip_err = hipGetDeviceProperties(&deviceProp, deviceId);
+    if (hip_err != hipSuccess)
+      return "Failed to query HIP device properties";
+    const uint32_t waveSize = (uint32_t)deviceProp.warpSize;
+    const uint32_t maxBlockSize = (uint32_t)deviceProp.maxThreadsPerBlock;
 
     // batch_size + 1 threads must fit in one block
     if (config->ioParams.batchSize + 1 > maxBlockSize) {
@@ -3174,8 +3158,6 @@ __host__ hipError_t run(XioEndpointConfig* config) {
                          target.controller.c_str());
         return hipErrorInvalidValue;
       }
-      // On rocjitsu (emu_mode=1) bar0_gpu is the BAR GPA so GPU stores
-      // trigger vfu_mmio_write → QEMU address_space_write → NVMe handler.
       ROCXIO_LOG_INFO("%s: NVMe BAR0 mapped for direct doorbell access "
                       "at %p.\n",
                       target.controller.c_str(), bar0_gpu);
@@ -3704,8 +3686,7 @@ __host__ hipError_t run(XioEndpointConfig* config) {
        *   (a) GPU-accessible: the GPU kernel indexes prpListPool directly.
        *   (b) pagemap-visible: getPhysAddr() returns the correct guest GPA
        *       that SPDK uses for DMA (not the HIP VA, not a wrong HMM GPA).
-       * The emu_mode PLAIN redirect that used to corrupt pagemap GPAs was
-       * removed in b9c250b; hipHostMallocMapped now gives correct GPAs. */
+       */
       bool pool_from_memalign = false;
       hipError_t pool_err = hipHostMalloc(&pool, prpPoolBytes,
                                           hipHostMallocMapped);
