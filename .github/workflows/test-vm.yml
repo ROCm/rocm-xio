@@ -102,10 +102,13 @@ jobs:
           - name: rdma-ep
             script: rdma
             gpu: true
-          # sdma-ep's GPU path is not exercised under rocjitsu yet.
+          # sdma-ep: its unit tests, and with the GPUs bound the queue
+          # reservation a kernel makes and the host-initiated channels.
+          # The run in which a kernel submits a copy stays off: see
+          # SDMA_SMOKE in the script.
           - name: sdma-ep
             script: sdma
-            gpu: false
+            gpu: true
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

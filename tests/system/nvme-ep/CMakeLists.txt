@@ -748,6 +748,55 @@ set_tests_properties(
   nvme-kv-wavefront-retrieve nvme-kv-wavefront-retrieve-mode8
   PROPERTIES DEPENDS nvme-kv-wavefront-store)
 
+# The queues in device memory. Mode 3 puts the submission and the completion
+# queue in VRAM and leaves the value in host memory; mode 11 puts the value
+# there too. A command at a time, the values checked on the way back, and
+# the manifest of four keys in one batch.
+foreach(_mode 3 11)
+  xio_add_script_test(
+    NAME nvme-kv-store-mode${_mode}
+    SCRIPT ${_kv_wrapper}
+    LABELS hardware nvme kv verify gpu
+    TIMEOUT 60
+    ARGS --kv-op store --key vramq${_mode} --memory-mode ${_mode}
+      --write-io 4 --batch-size 1
+    ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+  )
+  xio_add_script_test(
+    NAME nvme-kv-retrieve-mode${_mode}
+    SCRIPT ${_kv_wrapper}
+    LABELS hardware nvme kv verify gpu
+    TIMEOUT 60
+    ARGS --kv-op retrieve --key vramq${_mode} --memory-mode ${_mode}
+      --read-io 4 --batch-size 1 --verify
+    ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+  )
+  set_tests_properties(nvme-kv-retrieve-mode${_mode}
+    PROPERTIES DEPENDS nvme-kv-store-mode${_mode})
+endforeach()
+
+xio_add_script_test(
+  NAME nvme-kv-wavefront-store-mode3
+  SCRIPT ${_kv_wrapper}
+  LABELS hardware nvme kv verify gpu
+  TIMEOUT 120
+  ARGS --kv-op store --keys wfq0 wfq1 wfq2 wfq3 --value-size 4096
+    --data-buffer-size 16384 --memory-mode 3 --write-io 4 --batch-size 4
+  ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+)
+
+xio_add_script_test(
+  NAME nvme-kv-wavefront-retrieve-mode11
+  SCRIPT ${_kv_wrapper}
+  LABELS hardware nvme kv verify gpu
+  TIMEOUT 120
+  ARGS --kv-op retrieve --keys wfq0 wfq1 wfq2 wfq3 --value-size 4096
+    --data-buffer-size 16384 --memory-mode 11 --read-io 4 --batch-size 2
+  ENVIRONMENT "XIO_TESTER=${_xio_tester}"
+)
+set_tests_properties(nvme-kv-wavefront-retrieve-mode11
+  PROPERTIES DEPENDS nvme-kv-wavefront-store-mode3)
+
 # Roundtrip data-integrity: store 4 keys with distinct LFSR patterns,
 # cross-check via SPDK kvdev_mem_get_entry, then retrieve in reverse order
 # and verify each value byte-for-byte. Catches wrong-key returns and data
