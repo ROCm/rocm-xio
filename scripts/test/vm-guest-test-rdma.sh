@@ -21,6 +21,11 @@
 #   CTEST_LABEL   ctest label regex (default: rdma)
 #   CTEST_EXCLUDE ctest test-name regex to leave out (default: see below;
 #                 empty leaves nothing out)
+#   CTEST_ADVISORY  ctest test-name regex of the tests that run last and
+#                 whose failure does not fail this script (default: see
+#                 below; empty has none)
+#   CTEST_ADVISORY_TIMEOUT  Seconds those tests may take together
+#                 (default: 600)
 #   SKIP_GPU      Set to 1 to skip GPU bring-up and GPU tests
 
 set -euo pipefail
@@ -38,6 +43,19 @@ CTEST_LABEL="${CTEST_LABEL:-rdma}"
 #   rdma-write-bw-loopback  The guest image's ib_write_bw is built against
 #       its own rdma-core and does not load the patched one built here.
 CTEST_EXCLUDE="${CTEST_EXCLUDE-rdma-ep-num-queues|rdma-ep-batch-[0-9]+-queues|rdma-write-bw-loopback}"
+# Run last, and reported without failing the script:
+#   test-rdma-loopback*, rdma-xio-loopback-N, rdma-ep-batch-N  The tests in
+#       which a GPU kernel rings the NIC. rocm-ernic's doorbell BAR cannot
+#       be mapped, so each ring is a message from the rocjitsu server to
+#       QEMU, which hands it to the NIC's server and waits for the answer.
+#       A command from QEMU that crosses it on the one socket ends the
+#       GPU's session, as above, and every GPU test after it hangs. One
+#       queue makes that rare, not impossible: a hosted runner met it in
+#       its first run.
+#       Where the queues and the data live does not matter. These tests
+#       keep both in host memory; the message is the doorbell.
+CTEST_ADVISORY="${CTEST_ADVISORY-^test-rdma-loopback|^rdma-xio-loopback|^rdma-ep-batch-[0-9]+\$}"
+CTEST_ADVISORY_TIMEOUT="${CTEST_ADVISORY_TIMEOUT:-600}"
 SKIP_GPU="${SKIP_GPU:-0}"
 VENDOR="${VENDOR:-ionic}"
 
@@ -123,15 +141,43 @@ RDMA_DEVICE="rocm-rdma-${VENDOR}0"
 
 # Wrap with a wall-clock timeout: xio-tester can block in KFD/HSA syscalls
 # that ignore SIGTERM; --kill-after=30 sends SIGKILL as a backstop.
-ctest_args=(--label-regex "${CTEST_LABEL}" --output-on-failure --no-tests=error)
-[ -n "${CTEST_EXCLUDE}" ] && ctest_args+=(--exclude-regex "${CTEST_EXCLUDE}")
+run_ctest() { # run_ctest SECONDS CTEST-ARGS...
+    local limit="$1"
+    shift
+    timeout --kill-after=30 "${limit}" \
+        sudo env \
+        VENDOR="${VENDOR}" \
+        ROCXIO_RDMA_DEVICE="${RDMA_DEVICE}" \
+        PROVIDER="${VENDOR}" \
+        HSA_FORCE_FINE_GRAIN_PCIE=1 \
+        ctest "$@"
+}
 
-timeout --kill-after=30 1000 \
-    sudo env \
-    VENDOR="${VENDOR}" \
-    ROCXIO_RDMA_DEVICE="${RDMA_DEVICE}" \
-    PROVIDER="${VENDOR}" \
-    HSA_FORCE_FINE_GRAIN_PCIE=1 \
-    ctest "${ctest_args[@]}"
+ctest_args=(--label-regex "${CTEST_LABEL}" --output-on-failure --no-tests=error)
+
+required_exclude="${CTEST_EXCLUDE}"
+if [ -n "${CTEST_ADVISORY}" ]; then
+    required_exclude="${required_exclude:+${required_exclude}|}${CTEST_ADVISORY}"
+fi
+required_args=("${ctest_args[@]}")
+[ -n "${required_exclude}" ] && required_args+=(--exclude-regex "${required_exclude}")
+run_ctest 1000 "${required_args[@]}"
+
+if [ -n "${CTEST_ADVISORY}" ]; then
+    banner "Running the tests in which a GPU kernel rings the NIC (advisory)"
+    # The first failure is the end of the GPU's session more often than
+    # not, so do not wait out the timeouts of the tests after it.
+    advisory_args=("${ctest_args[@]}" --tests-regex "${CTEST_ADVISORY}"
+                   --stop-on-failure)
+    [ -n "${CTEST_EXCLUDE}" ] && advisory_args+=(--exclude-regex "${CTEST_EXCLUDE}")
+    advisory_rc=0
+    run_ctest "${CTEST_ADVISORY_TIMEOUT}" "${advisory_args[@]}" || advisory_rc=$?
+    if [ "${advisory_rc}" -ne 0 ]; then
+        echo "::warning title=rdma-ep advisory tests::The tests in which a" \
+             "GPU kernel rings the NIC did not all pass (ctest exit" \
+             "${advisory_rc}). They do not fail this job; see the comment" \
+             "beside CTEST_ADVISORY in vm-guest-test-rdma.sh."
+    fi
+fi
 
 banner "Done"

@@ -286,7 +286,8 @@ Job                 What runs
 ``nvme-ep-kv``      NVMe Key-Value on the SPDK controller, a command at
                     a time and a batch of keys to a doorbell ring
 ``rdma-ep``         ``rdma-ep`` loopback on the emulated NIC: a GPU
-                    kernel posts the work requests and rings the NIC
+                    kernel posts the work requests and rings the NIC.
+                    Those tests run last and do not fail the job
 ``sdma-ep``         ``sdma-ep`` unit tests; no GPU
 ==================  ==================================================
 
@@ -296,6 +297,12 @@ Two fleet overlays are layered on the flavor.
 registers to the GPU server, so that a GPU kernel's store to a doorbell
 reaches the drive. Each guest script lists the tests it leaves out under
 emulation, and why, beside its ``CTEST_EXCLUDE`` default.
+
+A ring of the emulated NIC is a message from the GPU's server to QEMU,
+and one that crosses a command from QEMU ends the GPU's session. So the
+``rdma-ep`` job runs the tests in which a kernel rings the NIC after all
+the others, and reports their failure as a warning: the regular
+expression is ``CTEST_ADVISORY`` in ``vm-guest-test-rdma.sh``.
 
 To run a job's script on a machine of your own, bring the same guest up
 with qemu-tool 3.1.0 from a qemu-minimal checkout, whose
