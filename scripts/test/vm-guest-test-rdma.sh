@@ -21,9 +21,9 @@
 #   CTEST_LABEL   ctest label regex (default: rdma)
 #   CTEST_EXCLUDE ctest test-name regex to leave out (default: see below;
 #                 empty leaves nothing out)
-#   CTEST_ADVISORY  ctest test-name regex of the tests that run last and
-#                 whose failure does not fail this script (default: see
-#                 below; empty has none)
+#   CTEST_ADVISORY  ctest test-name regex of tests to run last, whose
+#                 failure does not fail this script (default: none; see
+#                 below for when to name some)
 #   CTEST_ADVISORY_TIMEOUT  Seconds those tests may take together
 #                 (default: 600)
 #   SKIP_GPU      Set to 1 to skip GPU bring-up and GPU tests
@@ -43,18 +43,21 @@ CTEST_LABEL="${CTEST_LABEL:-rdma}"
 #   rdma-write-bw-loopback  The guest image's ib_write_bw is built against
 #       its own rdma-core and does not load the patched one built here.
 CTEST_EXCLUDE="${CTEST_EXCLUDE-rdma-ep-num-queues|rdma-ep-batch-[0-9]+-queues|rdma-write-bw-loopback}"
-# Run last, and reported without failing the script:
-#   test-rdma-loopback*, rdma-xio-loopback-N, rdma-ep-batch-N  The tests in
-#       which a GPU kernel rings the NIC. rocm-ernic's doorbell BAR cannot
-#       be mapped, so each ring is a message from the rocjitsu server to
-#       QEMU, which hands it to the NIC's server and waits for the answer.
-#       A command from QEMU that crosses it on the one socket ends the
-#       GPU's session, as above, and every GPU test after it hangs. One
-#       queue makes that rare, not impossible: a hosted runner met it in
-#       its first run.
-#       Where the queues and the data live does not matter. These tests
-#       keep both in host memory; the message is the doorbell.
-CTEST_ADVISORY="${CTEST_ADVISORY-^test-rdma-loopback|^rdma-xio-loopback|^rdma-ep-batch-[0-9]+\$}"
+# Tests to run last and report without failing the script. None by default.
+#
+# rocm-ernic's doorbell BAR cannot be mapped, so a GPU kernel's ring of the
+# NIC is a message from the rocjitsu server to QEMU, which hands it to the
+# NIC's server. When the server waits for the answer, a command from QEMU
+# that crosses it on the one socket ends the GPU's session, as above, and
+# every GPU test after it hangs: with one queue that is rare, not
+# impossible. The rocjitsu image of scripts/test/qemu-tool-coverage.xml
+# does not wait. It preloads the posted-write shim of the micro tests
+# (tests/micro/shim/posted.c), and the ring leaves as a posted message.
+#
+# With a rocjitsu that has no such shim, name the tests in which a kernel
+# rings the NIC here, so that the session's end is a warning:
+#   CTEST_ADVISORY='^test-rdma-loopback|^rdma-xio-loopback|^rdma-ep-batch-[0-9]+$'
+CTEST_ADVISORY="${CTEST_ADVISORY-}"
 CTEST_ADVISORY_TIMEOUT="${CTEST_ADVISORY_TIMEOUT:-600}"
 SKIP_GPU="${SKIP_GPU:-0}"
 VENDOR="${VENDOR:-ionic}"
@@ -164,7 +167,7 @@ required_args=("${ctest_args[@]}")
 run_ctest 1000 "${required_args[@]}"
 
 if [ -n "${CTEST_ADVISORY}" ]; then
-    banner "Running the tests in which a GPU kernel rings the NIC (advisory)"
+    banner "Running the advisory tests (CTEST_ADVISORY)"
     # The first failure is the end of the GPU's session more often than
     # not, so do not wait out the timeouts of the tests after it.
     advisory_args=("${ctest_args[@]}" --tests-regex "${CTEST_ADVISORY}"
@@ -173,10 +176,10 @@ if [ -n "${CTEST_ADVISORY}" ]; then
     advisory_rc=0
     run_ctest "${CTEST_ADVISORY_TIMEOUT}" "${advisory_args[@]}" || advisory_rc=$?
     if [ "${advisory_rc}" -ne 0 ]; then
-        echo "::warning title=rdma-ep advisory tests::The tests in which a" \
-             "GPU kernel rings the NIC did not all pass (ctest exit" \
-             "${advisory_rc}). They do not fail this job; see the comment" \
-             "beside CTEST_ADVISORY in vm-guest-test-rdma.sh."
+        echo "::warning title=rdma-ep advisory tests::The advisory tests" \
+             "did not all pass (ctest exit ${advisory_rc}). They do not" \
+             "fail this job; see the comment beside CTEST_ADVISORY in" \
+             "vm-guest-test-rdma.sh."
     fi
 fi
 

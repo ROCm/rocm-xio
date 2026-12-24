@@ -75,6 +75,15 @@ result is the CI's rocjitsu image (`rocjitsu-base` of `xio-micro images`) with
 `ldconfig`. Everything else in the image, `librocjitsu.so` and the plugins it
 shipped with included, is that image's build.
 
+The image also preloads the posted-write shim, `../shim/posted.c`, built here
+as `/usr/local/lib/xio-posted.so` and named by `LD_PRELOAD` in the image's
+environment. A rocjitsu that qemu-tool starts for a VM test gets it that way,
+since qemu-tool passes a server an image and a config and nothing else: a GPU
+kernel's store to another device's BAR then leaves as a posted message and
+cannot end the GPU's session by crossing a command from QEMU. `xio-micro` sets
+`LD_PRELOAD` itself for every server it starts, to its own build of the shim or,
+with `--no-shim`, to nothing.
+
 The image also gets a config, `gfx1250_mi455x_pc_coverage.json`: its own
 `gfx1250_mi455x.json` with the plugin on and the records written to
 `/var/lib/rocjitsu/pc-coverage/pc-coverage.log`. `xio-micro` writes a config of

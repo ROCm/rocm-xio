@@ -87,7 +87,7 @@ ROCJITSU_BASE = ("ghcr.io/sbates130272/"
                  "batesste-ci-images-ubuntu-rocm-rocjitsu"
                  ":20261209.gf1eefd7-rocjitsu.c1beef0")
 IMAGES = {
-    "rocjitsu": "ghcr.io/sbates130272/xio-micro-rocjitsu-cov:c1beef0-2",
+    "rocjitsu": "ghcr.io/sbates130272/xio-micro-rocjitsu-cov:c1beef0-3",
     "qemu": "ghcr.io/sbates130272/"
             "batesste-ci-images-ubuntu-qemu-libvfio-user-peer-mmio"
             ":20261209.gf1eefd7-qemu.9ff9d82-vfu.9d0916c",
@@ -1189,7 +1189,9 @@ def boot_vm(a, shard, binaries, known, attempt, pc_coverage):
             return b""
 
     try:
-        preload = []
+        # Set either way: the rocjitsu image preloads a shim of its own for
+        # the VM tests, and --no-shim has to mean none.
+        preload = ["-e", "LD_PRELOAD="]
         if a.shim:
             preload = ["-v", f"{a.work / 'build/shim'}:/shim:ro",
                        "-e", "LD_PRELOAD=/shim/posted.so"]

@@ -128,11 +128,13 @@
   now runs as it does on hardware: a kernel posts the work requests and rings
   the NIC. `XIO_HOST_MEM_PLAIN` is plain heap memory everywhere, so memory a
   kernel uses has to be asked for with another flag.
-- The `rdma-ep` job of `test-vm` runs the tests in which a GPU kernel rings
-  the NIC last, and their failure is a warning, not a failed job. Under
-  emulation each such ring is a message that can end the GPU's session when
-  it crosses a command from QEMU; `CTEST_ADVISORY` in
-  `scripts/test/vm-guest-test-rdma.sh` names the tests and says more.
+- The rocjitsu image of the VM tests runs its rocjitsu under the posted-write
+  shim of the micro tests (`tests/micro/shim/posted.c`). Under emulation a GPU
+  kernel's ring of the NIC or of QEMU's drive is a message, and one whose
+  answer the server waited for could end the GPU's session when it crossed a
+  command from QEMU; it is now sent posted. `CTEST_ADVISORY` in
+  `scripts/test/vm-guest-test-rdma.sh` can name tests whose failure is only a
+  warning, for a rocjitsu without the shim; by default it names none.
 - `nvme-ep`: a Key-Value run with a batch of more than one (the wavefront
   path) did nothing unless it was also `--infinite`: the key manifest was
   uploaded only inside the check of the amdgpu lockup timeout, and never

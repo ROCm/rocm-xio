@@ -6,8 +6,9 @@
 # Build the rocjitsu image the micro tests and the VM tests run: the CI's
 # rocjitsu image with its `rocjitsu` binary rebuilt from the source with the
 # patches in this directory, the pc-coverage plugin added beside the plugins
-# it ships, and a config that turns the plugin on for a rocjitsu that
-# something other than xio-micro starts.
+# it ships, a config that turns the plugin on for a rocjitsu that something
+# other than xio-micro starts, and the posted-write shim (../shim/posted.c)
+# preloaded into what the image runs.
 #
 #   tests/micro/rocjitsu/build-image.sh -s ROCM_SYSTEMS -c TOOLCHAIN \
 #     [-b BASE_IMAGE] [-t TAG] [-w DIR] [-r ROCM]
@@ -97,7 +98,8 @@ git -C "$SRC" archive "$COMMIT" emulation/rocjitsu runtimes/api-headers |
 echo "build-image: building rocjitsu $COMMIT with the patches in $TOOLCHAIN"
 docker run --rm -u "$(id -u):$(id -g)" \
   -e HOME=/tmp -e CCACHE_DIR=/ccache -e "ROCM=$ROCM" \
-  -v "$HERE:/patches:ro" -v "$WORK/src:/src" -v "$WORK/build:/build" \
+  -v "$HERE:/patches:ro" -v "$HERE/../shim:/shim:ro" \
+  -v "$WORK/src:/src" -v "$WORK/build:/build" \
   -v "$WORK/deps:/deps" -v "$WORK/ccache:/ccache" \
   --entrypoint bash "$TOOLCHAIN" -euc '
 for p in /patches/*.patch; do
@@ -121,10 +123,15 @@ llvm=$ROCM/lib/llvm/bin
   > /build/configure.log
 cmake --build /build --parallel "$(nproc)" \
   --target rocjitsu_bin rocjitsu_plugin_pc-coverage_so
+# The shim, as xio-micro builds the one it mounts into the servers of a
+# micro VM.
+$llvm/clang -O2 -Wall -Wextra -fPIC -shared \
+  -o /build/xio-posted.so /shim/posted.c -ldl
 '
 
 cp "$WORK/build/tools/rocjitsu/rocjitsu" \
-  "$WORK/build/librocjitsu_plugin_pc-coverage.so" "$WORK/image/"
+  "$WORK/build/librocjitsu_plugin_pc-coverage.so" \
+  "$WORK/build/xio-posted.so" "$WORK/image/"
 docker run --rm --network none --entrypoint cat "$BASE" \
   "$CONFIG_DIR/$CONFIG" > "$WORK/image/$CONFIG"
 python3 - "$WORK/image/$CONFIG" "$WORK/image/$COVERAGE_CONFIG" \
@@ -144,12 +151,19 @@ EOF
 # which was filled before this plugin existed. The directory the records
 # go to is for anyone to write, because qemu-tool runs the container as the
 # user who started the stack.
+#
+# LD_PRELOAD is how the shim reaches a rocjitsu that qemu-tool starts, which
+# takes an image and a config and nothing else. A store to another device's
+# BAR then leaves as a posted message, so it cannot cross a command from
+# QEMU on the one socket and end the GPU's session. xio-micro sets the
+# variable itself for the servers it starts, to its own copy or to nothing.
 cat > "$WORK/image/Dockerfile" <<EOF
 FROM $BASE
 COPY rocjitsu /usr/local/bin/rocjitsu
-COPY librocjitsu_plugin_pc-coverage.so /usr/local/lib/
+COPY librocjitsu_plugin_pc-coverage.so xio-posted.so /usr/local/lib/
 COPY $COVERAGE_CONFIG $CONFIG_DIR/
 RUN ldconfig && mkdir -p $COVERAGE_DIR && chmod 1777 $COVERAGE_DIR
+ENV LD_PRELOAD=/usr/local/lib/xio-posted.so
 EOF
 docker build -q -t "$TAG" "$WORK/image" > /dev/null
 

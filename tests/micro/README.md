@@ -412,7 +412,9 @@ Two more, in the SDMA endpoint and its emulation, are listed after them.
      preloads it into every server; `--no-shim` leaves it out. Its cost is that
      a store is no longer complete when the kernel ends, hence the settle rule
      above. It can go when QEMU's vfio-user client negotiates `twin_socket`, or
-     when the servers send the store posted themselves.
+     when the servers send the store posted themselves. The rocjitsu image
+     carries a copy, preloaded, for the VM tests, whose rocjitsu qemu-tool
+     starts; see [rocjitsu/README.md](rocjitsu/README.md).
    - **The gate.** HIP touches the GPU when it launches a kernel and when it
      waits for one, so the tests keep those away from the kernel's stores, as
      described under "Writing a case". This holds without the shim.

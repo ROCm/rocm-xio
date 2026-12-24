@@ -20,8 +20,13 @@
   server writes its records to
   /var/lib/rocjitsu/pc-coverage/pc-coverage.log in its own container, where
   .github/workflows/test-vm.yml takes them from.
+
+  The image also preloads the posted-write shim of the micro tests
+  (tests/micro/shim/posted.c) into its rocjitsu, so a GPU kernel's ring of
+  another device's BAR cannot cross a command from QEMU on the vfio-user
+  socket and end the GPU's session.
 -->
 <fleet xmlns="http://qemu-tool/fleet/1.0">
-  <rocjitsu-ref>ghcr.io/sbates130272/xio-micro-rocjitsu-cov:c1beef0-2</rocjitsu-ref>
+  <rocjitsu-ref>ghcr.io/sbates130272/xio-micro-rocjitsu-cov:c1beef0-3</rocjitsu-ref>
   <rocjitsu-config>gfx1250_mi455x_pc_coverage.json</rocjitsu-config>
 </fleet>
