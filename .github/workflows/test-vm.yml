@@ -118,7 +118,7 @@ jobs:
 
       - name: Boot the guest, build and test
         id: vm
-        uses: sbates130272/qemu-tool-action@4c7e1526645350846c299197082643eba4cde2a7 # v2.4.0
+        uses: sbates130272/qemu-tool-action@958cefee54a90b245402c94fef6266def40ef807 # v2.5.0
         with:
           qemu-tool-version: 3.1.0
           flavor: xio
