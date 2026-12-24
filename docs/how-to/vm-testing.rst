@@ -288,8 +288,7 @@ Job                 What runs
                     a time and a batch of keys to a doorbell ring; the
                     queues and the values in host memory and in VRAM
 ``rdma-ep``         ``rdma-ep`` loopback on the emulated NIC: a GPU
-                    kernel posts the work requests and rings the NIC.
-                    Those tests run last and do not fail the job
+                    kernel posts the work requests and rings the NIC
 ``sdma-ep``         ``sdma-ep`` unit tests, the queue reservation a
                     kernel makes, and host-initiated channels
 ==================  ==================================================
@@ -301,11 +300,14 @@ registers to the GPU server, so that a GPU kernel's store to a doorbell
 reaches the drive. Each guest script lists the tests it leaves out under
 emulation, and why, beside its ``CTEST_EXCLUDE`` default.
 
-A ring of the emulated NIC is a message from the GPU's server to QEMU,
-and one that crosses a command from QEMU ends the GPU's session. So the
-``rdma-ep`` job runs the tests in which a kernel rings the NIC after all
-the others, and reports their failure as a warning: the regular
-expression is ``CTEST_ADVISORY`` in ``vm-guest-test-rdma.sh``.
+A ring of the emulated NIC or of QEMU's drive is a message from the
+GPU's server to QEMU. A server that waits for the answer can read a
+command from QEMU in its place, which ends the GPU's session. The
+rocjitsu image the jobs run (``scripts/test/qemu-tool-coverage.xml``)
+starts its rocjitsu under the posted-write shim of the micro tests,
+``tests/micro/shim/posted.c``, so the message is sent and not waited
+for. With another rocjitsu, ``CTEST_ADVISORY`` in
+``vm-guest-test-rdma.sh`` names tests whose failure is then a warning.
 
 To run a job's script on a machine of your own, bring the same guest up
 with qemu-tool 3.1.0 from a qemu-minimal checkout, whose
