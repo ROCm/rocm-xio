@@ -71,7 +71,7 @@ jobs:
           persist-credentials: false
 
       - name: Boot the guest, build and test
-        uses: sbates130272/qemu-tool-action@4c7e1526645350846c299197082643eba4cde2a7 # v2.4.0
+        uses: sbates130272/qemu-tool-action@958cefee54a90b245402c94fef6266def40ef807 # v2.5.0
         with:
           # A release, so the fleet's container and guest images are pinned
           # with it. The xio fleet is one guest with two GPUs, two RDMA
